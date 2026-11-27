@@ -12,6 +12,7 @@
 #include "flutter/fml/memory/ref_ptr.h"
 #include "flutter/fml/trace_event.h"
 #include "impeller/base/allocation_size.h"
+#include "impeller/core/denial_live_textures.h"
 #include "impeller/core/formats.h"
 #include "impeller/renderer/backend/vulkan/capabilities_vk.h"
 #include "impeller/renderer/backend/vulkan/device_buffer_vk.h"
@@ -462,9 +463,22 @@ class AllocatedTextureSourceVK final : public TextureSourceVK {
         std::move(rt_image_views), context.GetResourceAllocator(),
         context.GetDeviceHolder()));
     is_valid_ = true;
+    // Transient storage is real memory where the GPU has no memoryless
+    // (lazily allocated) kind, as on desktop GPUs.
+    const bool transient = desc.storage_mode == StorageMode::kDeviceTransient;
+    DenialLiveTextures::Created(
+        static_cast<const TextureSourceVK*>(this), desc.size.width,
+        desc.size.height, static_cast<int>(desc.format),
+        BytesPerPixelForPixelFormat(desc.format),
+        static_cast<int>(desc.sample_count), desc.mip_count,
+        !transient                     ? ""
+        : supports_memoryless_textures ? "memoryless"
+                                       : "transient");
   }
 
-  ~AllocatedTextureSourceVK() = default;
+  ~AllocatedTextureSourceVK() {
+    DenialLiveTextures::Destroyed(static_cast<const TextureSourceVK*>(this));
+  }
 
   bool IsValid() const { return is_valid_; }
 

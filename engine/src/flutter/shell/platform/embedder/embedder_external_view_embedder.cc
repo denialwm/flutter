@@ -24,6 +24,7 @@
 #include "third_party/skia/include/gpu/ganesh/GrDirectContext.h"
 
 #ifdef IMPELLER_SUPPORTS_RENDERING
+#include "impeller/core/denial_live_textures.h"          // nogncheck
 #include "impeller/core/texture_descriptor.h"            // nogncheck
 #include "impeller/display_list/dl_dispatcher.h"         // nogncheck
 #include "impeller/display_list/dl_image_impeller.h"     // nogncheck
@@ -350,16 +351,16 @@ EmbedderExternalViewEmbedder::DenialLayeredAuditFrame(int64_t flutter_view_id) {
       << " compose_max_us=" << audit.compose_max.ToMicrosecondsF()
       << " recompose_total_us=" << audit.recompose_time.ToMicrosecondsF()
       << " recompose_max_us=" << audit.recompose_max.ToMicrosecondsF();
-#if defined(IMPELLER_SUPPORTS_RENDERING) && defined(SHELL_ENABLE_GL)
+#if defined(IMPELLER_SUPPORTS_RENDERING)
   // What the engine holds in GPU memory, every five seconds.
   static fml::TimePoint last_texture_report;
-  if (impeller::DenialLiveTexturesGLES::Enabled() &&
+  if (impeller::DenialLiveTextures::Enabled() &&
       now - last_texture_report >= fml::TimeDelta::FromSeconds(5)) {
     last_texture_report = now;
     FML_LOG(IMPORTANT) << "Denial live textures "
-                       << impeller::DenialLiveTexturesGLES::Describe();
+                       << impeller::DenialLiveTextures::Describe();
   }
-#endif  // IMPELLER_SUPPORTS_RENDERING && SHELL_ENABLE_GL
+#endif  // IMPELLER_SUPPORTS_RENDERING
   audit = DenialLayeredAudit{};
   audit.interval_start = now;
   return &audit;

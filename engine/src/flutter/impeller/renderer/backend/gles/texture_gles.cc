@@ -13,6 +13,7 @@
 #include "flutter/fml/trace_event.h"
 #include "impeller/base/allocation.h"
 #include "impeller/base/validation.h"
+#include "impeller/core/denial_live_textures.h"
 #include "impeller/core/formats.h"
 #include "impeller/core/texture_descriptor.h"
 #include "impeller/renderer/backend/gles/denial_resource_audit_gles.h"
@@ -201,18 +202,19 @@ TextureGLES::TextureGLES(std::shared_ptr<ReactorGLES> reactor,
   is_valid_ = true;
   if (!is_wrapped_) {
     const auto& descriptor = GetTextureDescriptor();
-    DenialLiveTexturesGLES::Created(
+    DenialLiveTextures::Created(
         this, tex_size.width, tex_size.height,
         static_cast<int>(descriptor.format),
         BytesPerPixelForPixelFormat(descriptor.format),
         static_cast<int>(descriptor.sample_count), descriptor.mip_count,
-        type_ == Type::kRenderBuffer ||
-            type_ == Type::kRenderBufferMultisampled);
+        type_ == Type::kRenderBuffer || type_ == Type::kRenderBufferMultisampled
+            ? "renderbuffer"
+            : "");
   }
 }
 
 TextureGLES::~TextureGLES() {
-  DenialLiveTexturesGLES::Destroyed(this);
+  DenialLiveTextures::Destroyed(this);
 }
 
 void TextureGLES::Leak() {
@@ -242,7 +244,7 @@ bool TextureGLES::IsStoredBottomUp() const {
 
 // |Texture|
 void TextureGLES::SetLabel(std::string_view label) {
-  DenialLiveTexturesGLES::Labeled(this, label);
+  DenialLiveTextures::Labeled(this, label);
 #ifdef IMPELLER_DEBUG
   reactor_->SetDebugLabel(handle_.Get(), label);
 #endif  // IMPELLER_DEBUG
@@ -250,7 +252,7 @@ void TextureGLES::SetLabel(std::string_view label) {
 
 // |Texture|
 void TextureGLES::SetLabel(std::string_view label, std::string_view trailing) {
-  DenialLiveTexturesGLES::Labeled(this, label, trailing);
+  DenialLiveTextures::Labeled(this, label, trailing);
 #ifdef IMPELLER_DEBUG
   if (reactor_->CanSetDebugLabels()) {
     reactor_->SetDebugLabel(handle_.Get(),
