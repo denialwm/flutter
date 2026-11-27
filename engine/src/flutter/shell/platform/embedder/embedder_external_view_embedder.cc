@@ -1988,7 +1988,11 @@ void DenialTrimSliceAttachments(
     std::map<std::tuple<int64_t, int64_t, bool>,
              EmbedderExternalViewEmbedder::DenialSliceAttachments>& kept,
     fml::TimePoint now) {
-  constexpr size_t kBudgetBytes = size_t{192} << 20;
+  // A single 4x MSAA full-screen slice on a 3392x2400 panel takes ~252 MB
+  // (color + depth/stencil). Keep enough headroom so active full-screen slices
+  // are reused instead of reallocated every frame; idle entries are still
+  // released after kDenialSliceAttachmentIdle.
+  constexpr size_t kBudgetBytes = size_t{512} << 20;
   std::erase_if(kept, [now](const auto& entry) {
     return now - entry.second.last_used > kDenialSliceAttachmentIdle;
   });
@@ -1997,7 +2001,7 @@ void DenialTrimSliceAttachments(
     bytes += DenialAttachmentBytes(attachments.msaa_color) +
              DenialAttachmentBytes(attachments.depth_stencil);
   }
-  while (bytes > kBudgetBytes && !kept.empty()) {
+  while (bytes > kBudgetBytes && kept.size() > 1) {
     auto oldest = std::min_element(
         kept.begin(), kept.end(), [](const auto& a, const auto& b) {
           return a.second.last_used < b.second.last_used;

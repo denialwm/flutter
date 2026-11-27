@@ -89,6 +89,30 @@ void WindowSurfaceLayer::Diff(DiffContext* context, const Layer* old_layer) {
 void WindowSurfaceLayer::Preroll(PrerollContext* context) {
   denial_cut_ = -1;
   denial_end_cut_ = -1;
+  // A composed window (texture_id_ < 0, e.g. a subsurface tree such as
+  // Firefox in tablet mode) without a backdrop or visible frame only clips its
+  // children to content_bounds. Avoid opening a kMaterialBegin cut with
+  // DlWindowSurfaceFilter, which Stagecraft rejects ("material filter") and
+  // forces into engine fallback on every frame.
+  const bool plain_composed_window =
+      texture_id_ < 0 && !backdrop_ &&
+      (style_.frame_color.isTransparent() ||
+       style_.bounds == style_.content_bounds);
+  if (plain_composed_window) {
+    auto clip = context->state_stack.save();
+    if (style_.radius > 0) {
+      clip.clipRRect(DlRoundRect::MakeRectXY(style_.content_bounds,
+                                             style_.radius, style_.radius),
+                     true);
+    } else {
+      clip.clipRect(style_.content_bounds, false);
+    }
+    DlRect child_bounds;
+    PrerollChildren(context, &child_bounds);
+    set_paint_bounds(style_.bounds.Expand(1));
+    context->renderable_state_flags = LayerStateStack::kCallerCanApplyOpacity;
+    return;
+  }
   if (context->view_embedder &&
       context->view_embedder->DenialLayeredComposition()) {
     // The material reads the composed scene below this window, so the window
@@ -194,10 +218,23 @@ void WindowSurfaceLayer::Paint(PaintContext& context) const {
       context.canvas->Restore();
     }
   } else {
+    const bool plain_composed_window =
+        !backdrop_ && (style_.frame_color.isTransparent() ||
+                       style_.bounds == style_.content_bounds);
     auto state = context.state_stack.save();
-    state.applyBackdropFilter(paint_bounds(), material_, DlBlendMode::kSrc,
-                              token);
-    state.clipRect(style_.content_bounds, false);
+    if (plain_composed_window) {
+      if (style_.radius > 0) {
+        state.clipRRect(DlRoundRect::MakeRectXY(style_.content_bounds,
+                                                style_.radius, style_.radius),
+                        true);
+      } else {
+        state.clipRect(style_.content_bounds, false);
+      }
+    } else {
+      state.applyBackdropFilter(paint_bounds(), material_, DlBlendMode::kSrc,
+                                token);
+      state.clipRect(style_.content_bounds, false);
+    }
     PaintChildren(context);
   }
 }
