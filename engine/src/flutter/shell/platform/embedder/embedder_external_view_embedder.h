@@ -146,12 +146,13 @@ class EmbedderExternalViewEmbedder final : public ExternalViewEmbedder {
 
   // A slice render's multisample color and depth/stencil attachments. Every
   // slice pass clears them and stores neither, so later renders of the same
-  // size reuse them instead of allocating their own (Vulkan; Impeller's
-  // render target cache does the same for its offscreen passes).
+  // size, and single-sampled ones a little smaller, reuse them instead of
+  // allocating their own (Vulkan; Impeller's render target cache does the
+  // same for its offscreen passes).
   struct DenialSliceAttachments {
     std::shared_ptr<impeller::Texture> msaa_color;
     std::shared_ptr<impeller::Texture> depth_stencil;
-    uint64_t last_frame = 0;
+    fml::TimePoint last_used;
   };
 
   // A clip that moves with a placed picture, which its raster carries:
@@ -458,8 +459,8 @@ class EmbedderExternalViewEmbedder final : public ExternalViewEmbedder {
   // Views whose frame took the composer handover's full damage: it stays
   // owed when that frame is not presented.
   std::set<int64_t> denial_handover_taken_;
-  // Slice attachments by width, height and multisampling, with the layered
-  // build that last used them (`denial_slice_frame_`).
+  // Slice attachments by width, height and multisampling
+  // (DenialSliceAttachmentsFor).
   std::map<std::tuple<int64_t, int64_t, bool>, DenialSliceAttachments>
       denial_slice_attachments_;
   uint64_t denial_slice_frame_ = 0;
