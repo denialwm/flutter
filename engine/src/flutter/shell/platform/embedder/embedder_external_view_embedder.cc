@@ -2482,6 +2482,11 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
           }
         }
       }
+      if (placement.has_value()) {
+        // The raster holds the picture opaque; its group opacity applies
+        // when the blits draw.
+        placement->opacity = picture_opacity;
+      }
       if (placement.has_value() != was_placed) {
         // The slice changes how it is drawn: where it stands still, the
         // frame's damage does not cover it.
