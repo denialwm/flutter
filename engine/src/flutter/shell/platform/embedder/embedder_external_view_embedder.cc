@@ -2210,6 +2210,12 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
 #ifdef IMPELLER_SUPPORTS_RENDERING
   if (aiks_context) {
     auto& content_context = aiks_context->GetContentContext();
+    // Each slice below renders as a frame of its own: one frame around them
+    // all keeps the text shadows every slice of this output frame draws.
+    content_context.GetTextShadowCache().MarkFrameStart();
+    fml::ScopedCleanupClosure text_shadow_frame([&content_context] {
+      content_context.GetTextShadowCache().MarkFrameEnd();
+    });
     const auto context = aiks_context->GetContext();
     auto& view_slices = denial_slices_[flutter_view_id];
     auto& slices = view_slices.slots;

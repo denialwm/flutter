@@ -840,6 +840,40 @@ TEST_P(AiksTest, TextWithShadowCache) {
             1u);
 }
 
+// Renders inside an open frame, as Denial renders the slices of one output
+// frame, share it: each keeps the shadows the others drew, and the frame's
+// end drops only what none of them used.
+TEST_P(AiksTest, NestedRendersShareTheTextShadowFrame) {
+  AiksContext aiks_context(GetContext(),
+                           std::make_shared<TypographerContextSkia>());
+  auto& cache = aiks_context.GetContentContext().GetTextShadowCache();
+  auto shadowed_text = [&](const char* text) {
+    DisplayListBuilder builder;
+    builder.Scale(GetContentScale().x, GetContentScale().y);
+    EXPECT_TRUE(RenderTextInCanvasSkia(
+        GetContext(), builder, text, kFontFixture,
+        TextRenderOptions{
+            .color = DlColor::kBlue(),
+            .filter = DlBlurMaskFilter::Make(DlBlurStyle::kNormal, 4)}));
+    return builder.Build();
+  };
+  auto first = shadowed_text("first slice");
+  auto second = shadowed_text("second slice");
+
+  cache.MarkFrameStart();
+  DisplayListToTexture(first, {400, 400}, aiks_context);
+  DisplayListToTexture(second, {400, 400}, aiks_context);
+  EXPECT_EQ(cache.GetCacheSizeForTesting(), 2u);
+  cache.MarkFrameEnd();
+  EXPECT_EQ(cache.GetCacheSizeForTesting(), 2u);
+
+  // The next frame draws the second slice only.
+  cache.MarkFrameStart();
+  DisplayListToTexture(second, {400, 400}, aiks_context);
+  cache.MarkFrameEnd();
+  EXPECT_EQ(cache.GetCacheSizeForTesting(), 1u);
+}
+
 TEST_P(AiksTest, MultipleTextWithShadowCache) {
   DisplayListBuilder builder;
   builder.Scale(GetContentScale().x, GetContentScale().y);

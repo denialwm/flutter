@@ -72,6 +72,11 @@ class TextShadowCache {
   };
 
   /// @brief Mark all glyph textures as unused this frame.
+  ///
+  /// Frames nest: a render inside an open frame belongs to it, and only the
+  /// outermost start and end take effect. Denial renders every slice of an
+  /// output frame, and every snapshot it takes, as a render of its own; with
+  /// flat frames each of them dropped the shadows the others had drawn.
   void MarkFrameStart();
 
   /// @brief Remove all glyph textures that were not referenced at least once.
@@ -105,6 +110,9 @@ class TextShadowCache {
                       TextShadowCacheKey::Hash,
                       TextShadowCacheKey::Equal>
       entries_;
+
+  /// Frames started and not yet ended.
+  int open_frames_ = 0;
 };
 
 }  // namespace impeller
