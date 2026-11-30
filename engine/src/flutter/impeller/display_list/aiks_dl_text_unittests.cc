@@ -906,6 +906,44 @@ TEST_P(AiksTest, RenderToTargetCullsNestedTextByTheCullRect) {
                              /*is_onscreen=*/false));
 }
 
+// A display list that sets its own transform (TransformReset, recorded by
+// DisplayListBuilder::SetTransform) sets it relative to where it is drawn,
+// as Denial's slice pictures are drawn under their slice's translation. The
+// first pass of RenderToTarget used to reset to identity instead, so it
+// culled the nested picture where it is not drawn and left the text's
+// glyphs out of the atlas: "Frame bounds are not present in the atlas".
+TEST_P(AiksTest, RenderToTargetRegistersTextOfANestedTransformReset) {
+  sk_sp<SkData> mapping =
+      flutter::testing::OpenFixtureAsSkData("Roboto-Regular.ttf");
+  ASSERT_TRUE(mapping);
+  SkFont font(txt::GetDefaultFontManager()->makeFromData(mapping), 50);
+  DisplayListBuilder picture_builder(/*prepare_rtree=*/true);
+  ASSERT_TRUE(RenderTextInCanvasSkia(
+      GetContext(), picture_builder, "label", "",
+      TextRenderOptions{.position = DlPoint(40, -60)}, font));
+  DisplayListBuilder slice_builder;
+  slice_builder.SetTransform(DlMatrix::MakeTranslation({20, 0}));
+  slice_builder.DrawDisplayList(picture_builder.Build());
+  DisplayListBuilder builder;
+  // Text the first pass registers, so the frame has a glyph atlas.
+  ASSERT_TRUE(RenderTextInCanvasSkia(
+      GetContext(), builder, "1234", "",
+      TextRenderOptions{.position = DlPoint(40, 360)}, font));
+  builder.Translate(0, 200);
+  builder.DrawDisplayList(slice_builder.Build());
+
+  AiksContext aiks_context(GetContext(),
+                           std::make_shared<TypographerContextSkia>());
+  RenderTarget target =
+      RenderTargetAllocator(GetContext()->GetResourceAllocator())
+          .CreateOffscreen(*GetContext(), ISize(400, 400), /*mip_count=*/1);
+  ASSERT_TRUE(target.IsValid());
+  EXPECT_TRUE(RenderToTarget(aiks_context.GetContentContext(), target,
+                             builder.Build(), Rect::MakeWH(400, 400),
+                             /*reset_host_buffer=*/true,
+                             /*is_onscreen=*/false));
+}
+
 TEST_P(AiksTest, MultipleTextWithShadowCache) {
   DisplayListBuilder builder;
   builder.Scale(GetContentScale().x, GetContentScale().y);

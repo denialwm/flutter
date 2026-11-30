@@ -505,6 +505,9 @@ class FirstPassDispatcher : public flutter::IgnoreAttributeDispatchHelper,
 
   const ContentContext& renderer_;
   Matrix matrix_;
+  // The transform the display list being dispatched is drawn with, which
+  // transformReset returns to, as DlDispatcherBase does.
+  Matrix initial_matrix_;
   std::vector<Matrix> stack_;
   std::vector<SavedScopeType> saved_scope_types_;
   std::unordered_map<int64_t, BackdropData> backdrop_data_;
