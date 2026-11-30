@@ -740,6 +740,11 @@ Canvas::Canvas(ContentContext& renderer,
   SetupRenderPass();
 }
 
+// The cull rect is the root clip coverage: nested display lists are culled
+// and layers sized within it, as the first pass that registers the frame's
+// glyphs culls them. With the whole target instead, a cull rect smaller than
+// the target (a Denial slice in pooled storage larger than the slice) let the
+// canvas draw text the first pass had left out of the glyph atlas.
 Canvas::Canvas(ContentContext& renderer,
                const RenderTarget& render_target,
                bool is_onscreen,
@@ -750,7 +755,9 @@ Canvas::Canvas(ContentContext& renderer,
       is_onscreen_(is_onscreen),
       requires_readback_(requires_readback),
       clip_coverage_stack_(EntityPassClipStack(
-          Rect::MakeSize(render_target.GetRenderTargetSize()))) {
+          Rect::MakeSize(render_target.GetRenderTargetSize())
+              .Intersection(cull_rect)
+              .value_or(Rect()))) {
   Initialize(cull_rect);
   SetupRenderPass();
 }
@@ -760,16 +767,14 @@ Canvas::Canvas(ContentContext& renderer,
                bool is_onscreen,
                bool requires_readback,
                IRect32 cull_rect)
-    : renderer_(renderer),
-      render_target_(render_target),
-      is_onscreen_(is_onscreen),
-      requires_readback_(requires_readback),
-      clip_coverage_stack_(EntityPassClipStack(
-          Rect::MakeSize(render_target.GetRenderTargetSize()))) {
-  Initialize(Rect::MakeLTRB(cull_rect.GetLeft(), cull_rect.GetTop(),
-                            cull_rect.GetRight(), cull_rect.GetBottom()));
-  SetupRenderPass();
-}
+    : Canvas(renderer,
+             render_target,
+             is_onscreen,
+             requires_readback,
+             Rect::MakeLTRB(cull_rect.GetLeft(),
+                            cull_rect.GetTop(),
+                            cull_rect.GetRight(),
+                            cull_rect.GetBottom())) {}
 
 void Canvas::Initialize(std::optional<Rect> cull_rect) {
   initial_cull_rect_ = cull_rect;

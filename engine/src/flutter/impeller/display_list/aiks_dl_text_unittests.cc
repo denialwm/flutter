@@ -874,6 +874,38 @@ TEST_P(AiksTest, NestedRendersShareTheTextShadowFrame) {
   EXPECT_EQ(cache.GetCacheSizeForTesting(), 1u);
 }
 
+// A cull rect smaller than the target bounds both passes of RenderToTarget,
+// as when Denial renders a slice into pooled storage larger than the slice.
+// The canvas used to cull a nested picture by the whole target and drew the
+// text past the cull rect, whose glyphs the first pass had not registered:
+// "Frame bounds are not present in the atlas".
+TEST_P(AiksTest, RenderToTargetCullsNestedTextByTheCullRect) {
+  sk_sp<SkData> mapping =
+      flutter::testing::OpenFixtureAsSkData("Roboto-Regular.ttf");
+  ASSERT_TRUE(mapping);
+  SkFont font(txt::GetDefaultFontManager()->makeFromData(mapping), 50);
+  DisplayListBuilder picture_builder(/*prepare_rtree=*/true);
+  ASSERT_TRUE(RenderTextInCanvasSkia(
+      GetContext(), picture_builder, "inside", "",
+      TextRenderOptions{.position = DlPoint(60, 100)}, font));
+  ASSERT_TRUE(RenderTextInCanvasSkia(
+      GetContext(), picture_builder, "OUTSIDE", "",
+      TextRenderOptions{.position = DlPoint(60, 340)}, font));
+  DisplayListBuilder builder;
+  builder.DrawDisplayList(picture_builder.Build());
+
+  AiksContext aiks_context(GetContext(),
+                           std::make_shared<TypographerContextSkia>());
+  RenderTarget target =
+      RenderTargetAllocator(GetContext()->GetResourceAllocator())
+          .CreateOffscreen(*GetContext(), ISize(400, 400), /*mip_count=*/1);
+  ASSERT_TRUE(target.IsValid());
+  EXPECT_TRUE(RenderToTarget(aiks_context.GetContentContext(), target,
+                             builder.Build(), Rect::MakeWH(400, 200),
+                             /*reset_host_buffer=*/true,
+                             /*is_onscreen=*/false));
+}
+
 TEST_P(AiksTest, MultipleTextWithShadowCache) {
   DisplayListBuilder builder;
   builder.Scale(GetContentScale().x, GetContentScale().y);
