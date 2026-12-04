@@ -6,7 +6,85 @@
 #include <algorithm>
 
 #include "flutter/common/graphics/texture.h"
+#include "flutter/display_list/effects/image_filters/dl_blur_image_filter.h"
+#include "flutter/display_list/effects/image_filters/dl_glass_image_filter.h"
 namespace flutter {
+namespace {
+
+bool IsPlanarMatrix(const DlMatrix& m) {
+  return m.m[2] == 0 && m.m[6] == 0 && m.m[8] == 0 && m.m[9] == 0 &&
+         m.m[10] == 1 && m.m[11] == 0 && m.m[14] == 0;
+}
+
+bool IsDirectStagecraftBackdrop(const DlImageFilter* filter) {
+  if (!filter) {
+    return false;
+  }
+  if (const DlBlurImageFilter* blur = filter->asBlur()) {
+    return !blur->bounds().has_value() &&
+           blur->tile_mode() == DlTileMode::kClamp &&
+           blur->backdrop_alpha_threshold() < 0.0f;
+  }
+  if (const DlGlassImageFilter* glass = filter->asGlass()) {
+    return glass->backdrop_alpha_threshold() < 0.0f;
+  }
+  return false;
+}
+
+void ApplyWindowContentClip(LayerStateStack::MutatorContext& state,
+                            const DlWindowSurfaceFilter::Style& style) {
+  if (style.radius > 0) {
+    state.clipRRect(DlRoundRect::MakeRectXY(style.content_bounds, style.radius,
+                                            style.radius),
+                    true);
+  } else {
+    state.clipRect(style.content_bounds, false);
+  }
+}
+
+// Проверяет, есть ли среди внешних мутаторов скруглённый ClipRRect (например,
+// PosedWindow в AppDeckLayer), полностью лежащий внутри content_bounds.
+// В этом случае Stagecraft уже сглаживает все 4 ребра и углы аналитически.
+bool HasOuterRoundedClipInside(const MutatorsStack& mutators,
+                               const DlRect& content_bounds) {
+  if (content_bounds.IsEmpty()) {
+    return false;
+  }
+  DlMatrix mutator_total;
+  for (auto it = mutators.Begin(); it != mutators.End(); ++it) {
+    if ((*it)->GetType() == MutatorType::kTransform) {
+      mutator_total = mutator_total * (*it)->GetMatrix();
+    }
+  }
+  if (!mutator_total.IsTranslationScaleOnly()) {
+    return false;
+  }
+  const DlRect content_root = content_bounds.TransformBounds(mutator_total);
+  constexpr DlScalar kSlack = 1e-2f;
+  DlMatrix current;
+  for (auto it = mutators.Begin(); it != mutators.End(); ++it) {
+    const auto& mutator = *it;
+    if (mutator->GetType() == MutatorType::kTransform) {
+      current = current * mutator->GetMatrix();
+    } else if (mutator->GetType() == MutatorType::kClipRRect &&
+               current.IsTranslationScaleOnly()) {
+      const DlRoundRect& rrect = mutator->GetRRect();
+      if (rrect.IsEmpty() || rrect.GetRadii().AreAllCornersEmpty()) {
+        continue;
+      }
+      const DlRect clip_root = rrect.GetBounds().TransformBounds(current);
+      if (clip_root.GetLeft() >= content_root.GetLeft() - kSlack &&
+          clip_root.GetTop() >= content_root.GetTop() - kSlack &&
+          clip_root.GetRight() <= content_root.GetRight() + kSlack &&
+          clip_root.GetBottom() <= content_root.GetBottom() + kSlack) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+}  // namespace
 WindowSurfaceLayer::WindowSurfaceLayer(DlWindowSurfaceFilter::Style style,
                                        std::shared_ptr<DlImageFilter> backdrop,
                                        int64_t texture_id,
@@ -93,30 +171,86 @@ void WindowSurfaceLayer::Preroll(PrerollContext* context) {
   denial_cut_ = -1;
   denial_end_cut_ = -1;
   plain_composed_window_ = false;
+  direct_backdrop_window_ = false;
+  outer_clipped_window_ = false;
   if (context->view_embedder &&
       context->view_embedder->DenialLayeredComposition()) {
     MutatorsStack mutators;
     context->state_stack.fill(&mutators);
     const DlMatrix matrix = context->state_stack.matrix();
-    if (texture_id_ < 0 && !backdrop_ && style_.radius == 0 &&
-        style_.bounds == style_.content_bounds &&
-        matrix.IsTranslationScaleOnly()) {
-      const DlRect device_bounds =
-          style_.content_bounds.TransformBounds(matrix);
-      // Дробные края требуют сглаживания, а прозрачность применяем
-      // к окну целиком, чтобы его поверхности правильно перекрывались.
-      plain_composed_window_ =
-          DlRect::Round(device_bounds) == device_bounds &&
-          std::none_of(mutators.Begin(), mutators.End(),
-                       [](const auto& mutator) {
-                         return mutator->GetType() == MutatorType::kOpacity &&
-                                mutator->GetAlpha() < 255;
-                       });
-      if (plain_composed_window_) {
+    const bool no_frame = style_.frame_color.isTransparent() ||
+                          style_.bounds == style_.content_bounds;
+    const bool opaque_group =
+        std::none_of(mutators.Begin(), mutators.End(), [](const auto& mutator) {
+          return mutator->GetType() == MutatorType::kOpacity &&
+                 mutator->GetAlpha() < 255;
+        });
+    const bool outer_rounded_clip =
+        style_.radius <= 0 && matrix.IsTranslationScaleOnly() &&
+        HasOuterRoundedClipInside(mutators, style_.content_bounds);
+    // Скруглённый ClipRRect в Stagecraft сглаживается аналитически на всех
+    // сторонах, а прямоугольник без скругления точен только на целых пикселях,
+    // если выше уже нет скруглённого клипа внутри content_bounds.
+    const bool clean_clip =
+        style_.radius > 0 || outer_rounded_clip ||
+        (matrix.IsTranslationScaleOnly() &&
+         DlRect::Round(style_.content_bounds.TransformBounds(matrix)) ==
+             style_.content_bounds.TransformBounds(matrix));
+    if (texture_id_ < 0 && no_frame && opaque_group && IsPlanarMatrix(matrix) &&
+        clean_clip) {
+      if (!backdrop_) {
+        plain_composed_window_ = true;
+        outer_clipped_window_ = outer_rounded_clip;
         auto clip = context->state_stack.save();
-        clip.clipRect(style_.content_bounds, false);
+        if (!outer_clipped_window_) {
+          ApplyWindowContentClip(clip, style_);
+        }
         DlRect child_bounds;
         PrerollChildren(context, &child_bounds);
+        set_paint_bounds(style_.bounds.Expand(1));
+        context->renderable_state_flags =
+            LayerStateStack::kCallerCanApplyOpacity;
+        return;
+      }
+      if (!style_.material_bounds.has_value() &&
+          IsDirectStagecraftBackdrop(backdrop_.get())) {
+        // Мобильные многослойные окна с фоном без порога альфы передаём в
+        // Stagecraft напрямую как материал стекла/размытия под скруглённым
+        // clip.
+        direct_backdrop_window_ = true;
+        outer_clipped_window_ = outer_rounded_clip;
+        context->has_texture_layer = true;
+        auto clip = context->state_stack.save();
+        if (!outer_clipped_window_) {
+          ApplyWindowContentClip(clip, style_);
+        }
+        MutatorsStack clipped_mutators;
+        context->state_stack.fill(&clipped_mutators);
+        DenialCutEntry entry;
+        entry.kind = DenialCutEntry::Kind::kMaterialBegin;
+        entry.filter = backdrop_;
+        entry.bounds = style_.content_bounds;
+        entry.blend_mode = DlBlendMode::kSrc;
+        if (cache_prepared_) {
+          entry.backdrop_cache = cache_;
+        }
+        denial_cut_ = context->view_embedder->DenialRegisterCut(
+            std::make_unique<EmbeddedViewParams>(
+                context->state_stack.matrix(), style_.content_bounds.GetSize(),
+                clipped_mutators),
+            std::move(entry));
+        DlRect child_bounds;
+        PrerollChildren(context, &child_bounds);
+        DenialCutEntry end;
+        end.kind = DenialCutEntry::Kind::kMaterialEnd;
+        end.begin_cut = denial_cut_;
+        MutatorsStack end_mutators;
+        context->state_stack.fill(&end_mutators);
+        denial_end_cut_ = context->view_embedder->DenialRegisterCut(
+            std::make_unique<EmbeddedViewParams>(
+                context->state_stack.matrix(), style_.content_bounds.GetSize(),
+                end_mutators),
+            std::move(end));
         set_paint_bounds(style_.bounds.Expand(1));
         context->renderable_state_flags =
             LayerStateStack::kCallerCanApplyOpacity;
@@ -196,7 +330,13 @@ void WindowSurfaceLayer::Paint(PaintContext& context) const {
     if (texture_id_ < 0) {
       {
         auto state = context.state_stack.save();
-        state.clipRect(style_.content_bounds, false);
+        if (direct_backdrop_window_) {
+          if (!outer_clipped_window_) {
+            ApplyWindowContentClip(state, style_);
+          }
+        } else {
+          state.clipRect(style_.content_bounds, false);
+        }
         PaintChildren(context);
       }
       DenialContinueInSlice(context, denial_end_cut_);
@@ -225,11 +365,15 @@ void WindowSurfaceLayer::Paint(PaintContext& context) const {
     }
   } else {
     auto state = context.state_stack.save();
-    if (!plain_composed_window_) {
+    if (plain_composed_window_) {
+      if (!outer_clipped_window_) {
+        ApplyWindowContentClip(state, style_);
+      }
+    } else {
       state.applyBackdropFilter(paint_bounds(), material_, DlBlendMode::kSrc,
                                 token);
+      state.clipRect(style_.content_bounds, false);
     }
-    state.clipRect(style_.content_bounds, false);
     PaintChildren(context);
   }
 }
