@@ -2918,7 +2918,7 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
             solid_placement.opacity = solid.solid_opacity;
             solid_placement.solid = true;
             solid_placement.blits.push_back(
-                {.source = DlRect::MakeLTRB(16, 16, 48, 48),
+                {.source = DlRect::MakeLTRB(31.5, 31.5, 32.5, 32.5),
                  .destination = *dest});
             placement = std::move(solid_placement);
             next_solid_rgb = rgb;
