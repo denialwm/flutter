@@ -209,6 +209,23 @@ class EmbedderExternalViewEmbedder final : public ExternalViewEmbedder {
     std::vector<DenialBakedClip> baked;
   };
 
+  // A slice captured into Stagecraft direct-draw primitives (shapes, filled
+  // paths, images, glyphs) that bypass Impeller offscreen slice rendering.
+  struct DenialDirectSlice {
+    std::vector<DenialFlutterDirectShape> shapes;
+    std::vector<DenialFlutterDirectGradStop> grad_stops;
+    std::vector<DenialFlutterDirectClip> clips;
+    std::vector<std::array<float, 4>> edges;
+    std::vector<DenialFlutterDirectTexQuad> tex_quads;
+    std::vector<DenialFlutterDirectStep> steps;
+    // Retained Impeller textures borrowed zero-copy by Stagecraft.
+    std::vector<std::shared_ptr<impeller::Texture>> textures;
+    // Parallel C descriptors populated on stage (pointers refer into this
+    // struct's vectors and textures).
+    std::vector<DenialFlutterDirectImage> image_descs;
+    DenialFlutterDirectSlice raw = {};
+  };
+
   // One retained engine-rendered slice of a Denial output view. `rects` are
   // the parts of `bounds` the slice paints, which composition blits instead
   // of the whole bounds when they cover markedly less.
@@ -221,6 +238,9 @@ class EmbedderExternalViewEmbedder final : public ExternalViewEmbedder {
     bool msaa = false;
     std::vector<DlIRect> rects;
     DenialSliceStorage storage;
+    // Present when this slice is rendered directly by Stagecraft (no offscreen
+    // `storage` allocated or rasterized).
+    std::optional<DenialDirectSlice> direct;
     // The retained picture group the last build drew, its target-from-anchor
     // matrix, group opacity, and anchor-space bounds; empty when the slice
     // drew anything else.
@@ -437,7 +457,24 @@ class EmbedderExternalViewEmbedder final : public ExternalViewEmbedder {
   };
   const bool denial_layered_audit_enabled_;
   const bool denial_dl_op_audit_enabled_;
+  const bool denial_direct_draw_enabled_;
+  const bool denial_direct_audit_enabled_;
   std::unordered_map<int64_t, DenialLayeredAudit> denial_layered_audits_;
+
+  struct DenialDirectAudit {
+    fml::TimePoint last_report;
+    bool initialized = false;
+    uint64_t frames = 0;
+    uint64_t total_slices = 0;
+    uint64_t direct_slices = 0;
+    uint64_t direct_reused = 0;
+    uint64_t direct_shapes = 0;
+    uint64_t direct_tex_quads = 0;
+    uint64_t fallback_slices = 0;
+    std::unordered_map<std::string, uint64_t> fallback_reasons;
+  };
+  DenialDirectAudit denial_direct_audit_;
+  void DenialMaybeLogDirectAudit();
 
   // Cumulative DisplayList opcode & paint-attribute census across frames when
   // DENIAL_DL_OP_AUDIT=1, logged every 3 seconds so a live UI tour measures

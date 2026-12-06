@@ -17,6 +17,8 @@
 
 #include "flutter/common/constants.h"
 #include "flutter/display_list/dl_text.h"
+#include "flutter/display_list/effects/color_sources/dl_linear_gradient_color_source.h"
+#include "flutter/display_list/effects/dl_mask_filter.h"
 #include "flutter/display_list/effects/image_filters/dl_blur_image_filter.h"
 #include "flutter/display_list/effects/image_filters/dl_glass_image_filter.h"
 #include "flutter/display_list/geometry/dl_path_builder.h"
@@ -36,6 +38,9 @@
 #include "impeller/renderer/capabilities.h"              // nogncheck
 #include "impeller/renderer/render_target.h"             // nogncheck
 #include "impeller/tessellator/path_tessellator.h"       // nogncheck
+#include "impeller/typographer/glyph_atlas.h"            // nogncheck
+#include "impeller/typographer/lazy_glyph_atlas.h"       // nogncheck
+#include "impeller/typographer/text_frame.h"             // nogncheck
 #ifdef SHELL_ENABLE_GL
 #include "impeller/renderer/backend/gles/context_gles.h"  // nogncheck
 #include "impeller/renderer/backend/gles/texture_gles.h"  // nogncheck
@@ -78,6 +83,19 @@ static bool DenialRenderAuditRequested() {
 
 static bool DenialDlOpAuditRequested() {
   return DenialEnvFlagEnabled("DENIAL_DL_OP_AUDIT");
+}
+
+static bool DenialDirectDrawRequested() {
+  const char* value = std::getenv("DENIAL_STAGECRAFT_DIRECT_DRAW");
+  if (value == nullptr) {
+    return true;
+  }
+  return DenialEnvFlagEnabled("DENIAL_STAGECRAFT_DIRECT_DRAW");
+}
+
+static bool DenialDirectAuditRequested() {
+  return DenialEnvFlagEnabled("DENIAL_DIRECT_AUDIT") ||
+         DenialRenderAuditRequested();
 }
 
 // Cut identifiers never collide with Dart platform view identifiers.
@@ -188,7 +206,9 @@ EmbedderExternalViewEmbedder::EmbedderExternalViewEmbedder(
       create_render_target_callback_(create_render_target_callback),
       present_callback_(present_callback),
       denial_layered_audit_enabled_(DenialRenderAuditRequested()),
-      denial_dl_op_audit_enabled_(DenialDlOpAuditRequested()) {
+      denial_dl_op_audit_enabled_(DenialDlOpAuditRequested()),
+      denial_direct_draw_enabled_(DenialDirectDrawRequested()),
+      denial_direct_audit_enabled_(DenialDirectAuditRequested()) {
   FML_DCHECK(create_render_target_callback_);
   FML_DCHECK(present_callback_);
 }
@@ -1209,6 +1229,1456 @@ void EmbedderExternalViewEmbedder::DenialMaybeLogDlOpCensus() {
         << " blk_ren_px=" << (static_cast<double>(s.blocked_ren_px) / 1e6) << "M";
   }
 }
+
+void EmbedderExternalViewEmbedder::DenialMaybeLogDirectAudit() {
+  if (!denial_direct_audit_enabled_) {
+    return;
+  }
+  ++denial_direct_audit_.frames;
+  const fml::TimePoint now = fml::TimePoint::Now();
+  if (!denial_direct_audit_.initialized) {
+    denial_direct_audit_.initialized = true;
+    denial_direct_audit_.last_report = now;
+    return;
+  }
+  if (now - denial_direct_audit_.last_report < fml::TimeDelta::FromSeconds(3)) {
+    return;
+  }
+  denial_direct_audit_.last_report = now;
+  const auto& a = denial_direct_audit_;
+  const double pct =
+      a.total_slices > 0
+          ? 100.0 * static_cast<double>(a.direct_slices) /
+                static_cast<double>(a.total_slices)
+          : 0.0;
+  std::ostringstream reasons;
+  if (!a.fallback_reasons.empty()) {
+    std::vector<std::pair<std::string, uint64_t>> sorted(
+        a.fallback_reasons.begin(), a.fallback_reasons.end());
+    std::sort(sorted.begin(), sorted.end(),
+              [](const auto& x, const auto& y) { return x.second > y.second; });
+    reasons << " fallbacks=[";
+    for (size_t i = 0; i < sorted.size() && i < 8; ++i) {
+      if (i > 0) {
+        reasons << ", ";
+      }
+      reasons << sorted[i].first << ":" << sorted[i].second;
+    }
+    reasons << "]";
+  }
+  FML_LOG(IMPORTANT) << std::fixed << std::setprecision(1)
+                     << "Denial direct-draw audit frames=" << a.frames
+                     << " direct=" << a.direct_slices << "/" << a.total_slices
+                     << " (" << pct << "%)"
+                     << " reused=" << a.direct_reused
+                     << " fallback=" << a.fallback_slices
+                     << " shapes=" << a.direct_shapes
+                     << " tex_quads=" << a.direct_tex_quads << reasons.str();
+}
+
+#if defined(IMPELLER_SUPPORTS_RENDERING) && defined(SHELL_ENABLE_VULKAN)
+namespace {
+
+void* DenialDirectTextureRetain(void* user_data) {
+  auto* src = static_cast<std::shared_ptr<impeller::Texture>*>(user_data);
+  if (!src || !*src) {
+    return nullptr;
+  }
+  return new std::shared_ptr<impeller::Texture>(*src);
+}
+
+void DenialDirectTextureRelease(void* token) {
+  delete static_cast<std::shared_ptr<impeller::Texture>*>(token);
+}
+
+bool DenialClipEqual(const DenialFlutterDirectClip& a,
+                     const DenialFlutterDirectClip& b) {
+  return std::memcmp(&a, &b, sizeof(DenialFlutterDirectClip)) == 0;
+}
+
+bool DenialClipVecEqual(const std::vector<DenialFlutterDirectClip>& a,
+                        const std::vector<DenialFlutterDirectClip>& b) {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (!DenialClipEqual(a[i], b[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+class DenialDirectEdgeCollector final
+    : public impeller::PathTessellator::VertexWriter {
+ public:
+  DenialDirectEdgeCollector(std::vector<std::array<float, 4>>& out,
+                            const DlMatrix& transform)
+      : out_(out), transform_(transform) {}
+
+  void Write(impeller::Point pt) override {
+    contour_.push_back(transform_ * pt);
+  }
+
+  void EndContour() override {
+    if (contour_.size() >= 3) {
+      for (size_t i = 0; i < contour_.size(); ++i) {
+        const impeller::Point a = contour_[i];
+        const impeller::Point b = contour_[(i + 1) % contour_.size()];
+        if (a.y != b.y) {
+          out_.push_back({a.x, a.y, b.x, b.y});
+        }
+      }
+    }
+    contour_.clear();
+  }
+
+ private:
+  std::vector<std::array<float, 4>>& out_;
+  DlMatrix transform_;
+  std::vector<impeller::Point> contour_;
+};
+
+float DenialAttractToOne(float x) {
+  constexpr float kEps = 0.005f;
+  if (std::abs(x - 1.0f) < kEps) {
+    return 1.0f;
+  }
+  if (std::abs(x + 1.0f) < kEps) {
+    return -1.0f;
+  }
+  return x;
+}
+
+// Walks a DisplayList and captures all 17 Denial UI ops into a
+// DenialDirectSlice for zero-offscreen Stagecraft rendering. Fails fast with a
+// short reason string on any unsupported op, attribute, or overlapping
+// translucent saveLayer so the caller falls back cleanly to Impeller.
+class DenialDirectSliceCapture final : public virtual DlOpReceiver {
+ public:
+  using DirectSlice = EmbedderExternalViewEmbedder::DenialDirectSlice;
+
+  DenialDirectSliceCapture(impeller::ContentContext& content_context,
+                           const std::shared_ptr<impeller::Context>& context,
+                           const DlIRect& slice_bounds)
+      : content_context_(content_context),
+        context_(context),
+        slice_bounds_(DlRect::Make(slice_bounds)) {}
+
+  bool failed() const { return failed_; }
+  const char* fail_reason() const { return fail_reason_; }
+
+  bool Finalize(DirectSlice& out, bool* atlas_touched) {
+    if (failed_) {
+      return false;
+    }
+    if (!ResolveTexts(atlas_touched)) {
+      return false;
+    }
+    out = std::move(out_);
+    return true;
+  }
+
+  // Paint attribute setters --------------------------------------------------
+  void setAntiAlias(bool aa) override { paint_.aa = aa; }
+  void setDrawStyle(DlDrawStyle style) override { paint_.style = style; }
+  void setColor(DlColor color) override { paint_.color = color; }
+  void setStrokeWidth(DlScalar width) override { paint_.stroke_width = width; }
+  void setStrokeMiter(DlScalar) override {}
+  void setStrokeCap(DlStrokeCap cap) override { paint_.stroke_cap = cap; }
+  void setStrokeJoin(DlStrokeJoin join) override { paint_.stroke_join = join; }
+  void setColorSource(const DlColorSource* source) override {
+    paint_.linear_grad = nullptr;
+    paint_.other_color_source = false;
+    if (source == nullptr) {
+      return;
+    }
+    if (const DlLinearGradientColorSource* lg = source->asLinearGradient()) {
+      paint_.linear_grad = lg;
+    } else {
+      paint_.other_color_source = true;
+    }
+  }
+  void setColorFilter(const DlColorFilter* filter) override {
+    paint_.has_color_filter = (filter != nullptr);
+  }
+  void setInvertColors(bool invert) override { paint_.invert_colors = invert; }
+  void setBlendMode(DlBlendMode mode) override { paint_.blend = mode; }
+  void setMaskFilter(const DlMaskFilter* filter) override {
+    paint_.has_blur_mask = false;
+    paint_.unsupported_mask_filter = false;
+    if (filter == nullptr) {
+      return;
+    }
+    if (const DlBlurMaskFilter* blur = filter->asBlur()) {
+      if (blur->style() == DlBlurStyle::kNormal &&
+          std::isfinite(blur->sigma()) && blur->sigma() > 0.0f) {
+        paint_.has_blur_mask = true;
+        paint_.blur_sigma = blur->sigma();
+        paint_.blur_respect_ctm = blur->respectCTM();
+        return;
+      }
+    }
+    paint_.unsupported_mask_filter = true;
+  }
+  void setImageFilter(const DlImageFilter* filter) override {
+    paint_.has_image_filter = (filter != nullptr);
+  }
+
+  // Save / SaveLayer / Restore -----------------------------------------------
+  void save() override {
+    if (failed_) {
+      return;
+    }
+    state_stack_.push_back(state_);
+  }
+
+  void saveLayer(const DlRect& bounds,
+                 const SaveLayerOptions options,
+                 const DlImageFilter* backdrop,
+                 std::optional<int64_t> backdrop_id) override {
+    if (failed_) {
+      return;
+    }
+    if (backdrop != nullptr || options.contains_backdrop_filter()) {
+      Fail("saveLayer-backdrop");
+      return;
+    }
+    state_stack_.push_back(state_);
+    float layer_alpha = 1.0f;
+    if (options.renders_with_attributes()) {
+      if (paint_.blend != DlBlendMode::kSrcOver || paint_.has_color_filter ||
+          paint_.has_image_filter || paint_.has_blur_mask ||
+          paint_.unsupported_mask_filter || paint_.invert_colors ||
+          paint_.linear_grad != nullptr || paint_.other_color_source) {
+        Fail("saveLayer-attr");
+        return;
+      }
+      layer_alpha = paint_.color.getAlphaF();
+    }
+    if (options.bounds_from_caller()) {
+      clipRect(bounds, DlClipOp::kIntersect, false);
+    }
+    if (layer_alpha <= 0.0f) {
+      state_.clipped_out = true;
+      return;
+    }
+    if (layer_alpha < 1.0f) {
+      state_.opacity *= layer_alpha;
+      state_.pushed_layer_group = true;
+      layer_groups_.emplace_back();
+    }
+  }
+
+  void restore() override {
+    if (failed_) {
+      return;
+    }
+    if (state_.pushed_layer_group) {
+      LayerGroup finished = std::move(layer_groups_.back());
+      layer_groups_.pop_back();
+      if (finished.has_union && !layer_groups_.empty()) {
+        if (!RecordGroupRect(finished.union_rect)) {
+          return;
+        }
+      }
+    }
+    if (!state_stack_.empty()) {
+      state_ = std::move(state_stack_.back());
+      state_stack_.pop_back();
+    }
+  }
+
+  // Transforms ---------------------------------------------------------------
+  void translate(DlScalar tx, DlScalar ty) override {
+    state_.matrix = state_.matrix * DlMatrix::MakeTranslation({tx, ty, 0});
+  }
+  void scale(DlScalar sx, DlScalar sy) override {
+    state_.matrix = state_.matrix * DlMatrix::MakeScale({sx, sy, 1});
+  }
+  void rotate(DlScalar degrees) override {
+    if (std::fmod(std::abs(degrees), 360.0f) > 1e-4f) {
+      state_.non_axis_transform = true;
+    }
+  }
+  void skew(DlScalar sx, DlScalar sy) override {
+    if (std::abs(sx) > 1e-5f || std::abs(sy) > 1e-5f) {
+      state_.non_axis_transform = true;
+    }
+  }
+  // clang-format off
+  void transform2DAffine(DlScalar mxx, DlScalar mxy, DlScalar mxt,
+                         DlScalar myx, DlScalar myy, DlScalar myt) override {
+    state_.matrix = state_.matrix * DlMatrix::MakeRow(mxx, mxy, 0, mxt,
+                                                      myx, myy, 0, myt,
+                                                      0, 0, 1, 0,
+                                                      0, 0, 0, 1);
+  }
+  void transformFullPerspective(
+      DlScalar mxx, DlScalar mxy, DlScalar mxz, DlScalar mxt,
+      DlScalar myx, DlScalar myy, DlScalar myz, DlScalar myt,
+      DlScalar mzx, DlScalar mzy, DlScalar mzz, DlScalar mzt,
+      DlScalar mwx, DlScalar mwy, DlScalar mwz, DlScalar mwt) override {
+    state_.matrix = state_.matrix * DlMatrix::MakeRow(mxx, mxy, mxz, mxt,
+                                                      myx, myy, myz, myt,
+                                                      mzx, mzy, mzz, mzt,
+                                                      mwx, mwy, mwz, mwt);
+  }
+  // clang-format on
+  void transformReset() override {
+    state_.matrix = DlMatrix();
+    state_.non_axis_transform = false;
+  }
+
+  // Clips --------------------------------------------------------------------
+  void clipRect(const DlRect& rect, DlClipOp clip_op, bool is_aa) override {
+    if (failed_ || state_.clipped_out) {
+      return;
+    }
+    if (clip_op != DlClipOp::kIntersect) {
+      Fail("clip-diff");
+      return;
+    }
+    if (!CheckAxisScale("clipRect-xform")) {
+      return;
+    }
+    const DlRect mapped = MapRect(rect);
+    if (mapped.IsEmpty()) {
+      state_.clipped_out = true;
+      return;
+    }
+    // Skip redundant clip that fully encloses the slice.
+    if (mapped.Contains(slice_bounds_)) {
+      return;
+    }
+    DenialFlutterDirectClip c = {};
+    c.kind = 0;
+    c.rect[0] = mapped.GetLeft();
+    c.rect[1] = mapped.GetTop();
+    c.rect[2] = mapped.GetRight();
+    c.rect[3] = mapped.GetBottom();
+    state_.clips.push_back(c);
+  }
+
+  void clipOval(const DlRect& bounds, DlClipOp clip_op, bool is_aa) override {
+    if (failed_ || state_.clipped_out) {
+      return;
+    }
+    if (clip_op != DlClipOp::kIntersect) {
+      Fail("clip-diff");
+      return;
+    }
+    if (!CheckAxisScale("clipOval-xform")) {
+      return;
+    }
+    const DlRect mapped = MapRect(bounds);
+    if (mapped.IsEmpty()) {
+      state_.clipped_out = true;
+      return;
+    }
+    DenialFlutterDirectClip c = {};
+    c.kind = 2;
+    c.rect[0] = mapped.GetLeft();
+    c.rect[1] = mapped.GetTop();
+    c.rect[2] = mapped.GetRight();
+    c.rect[3] = mapped.GetBottom();
+    state_.clips.push_back(c);
+  }
+
+  void clipRoundRect(const DlRoundRect& rrect,
+                     DlClipOp clip_op,
+                     bool is_aa) override {
+    if (failed_ || state_.clipped_out) {
+      return;
+    }
+    if (clip_op != DlClipOp::kIntersect) {
+      Fail("clip-diff");
+      return;
+    }
+    if (!CheckAxisScale("clipRRect-xform")) {
+      return;
+    }
+    const DlRect mapped = MapRect(rrect.GetBounds());
+    if (mapped.IsEmpty()) {
+      state_.clipped_out = true;
+      return;
+    }
+    const float sx = state_.matrix.m[0];
+    const float sy = state_.matrix.m[5];
+    const auto& r = rrect.GetRadii();
+    DenialFlutterDirectClip c = {};
+    c.kind = 1;
+    c.rect[0] = mapped.GetLeft();
+    c.rect[1] = mapped.GetTop();
+    c.rect[2] = mapped.GetRight();
+    c.rect[3] = mapped.GetBottom();
+    c.radii[0] = r.top_left.width * sx;
+    c.radii[1] = r.top_left.height * sy;
+    c.radii[2] = r.top_right.width * sx;
+    c.radii[3] = r.top_right.height * sy;
+    c.radii[4] = r.bottom_right.width * sx;
+    c.radii[5] = r.bottom_right.height * sy;
+    c.radii[6] = r.bottom_left.width * sx;
+    c.radii[7] = r.bottom_left.height * sy;
+    state_.clips.push_back(c);
+  }
+
+  void clipRoundSuperellipse(const DlRoundSuperellipse& rse,
+                             DlClipOp clip_op,
+                             bool is_aa) override {
+    if (failed_ || state_.clipped_out) {
+      return;
+    }
+    if (clip_op != DlClipOp::kIntersect) {
+      Fail("clip-diff");
+      return;
+    }
+    if (!CheckAxisScale("clipRSE-xform")) {
+      return;
+    }
+    const impeller::RoundSuperellipsePathSource source(rse);
+    EmitPathClip(source, rse.GetBounds());
+  }
+
+  void clipPath(const DlPath& path, DlClipOp clip_op, bool is_aa) override {
+    if (failed_ || state_.clipped_out) {
+      return;
+    }
+    if (clip_op != DlClipOp::kIntersect) {
+      Fail("clip-diff");
+      return;
+    }
+    if (!CheckAxisScale("clipPath-xform")) {
+      return;
+    }
+    EmitPathClip(path, path.GetBounds());
+  }
+
+  // Draws --------------------------------------------------------------------
+  void drawRect(const DlRect& rect) override {
+    if (failed_ || state_.clipped_out) {
+      return;
+    }
+    if (!CheckAxisScale("drawRect-xform") || !CheckBasePaint("drawRect")) {
+      return;
+    }
+    if (paint_.style == DlDrawStyle::kStroke || paint_.has_blur_mask ||
+        paint_.linear_grad != nullptr) {
+      drawRoundRect(DlRoundRect::MakeRect(rect));
+      return;
+    }
+    const DlRect mapped = MapRect(rect);
+    if (mapped.IsEmpty()) {
+      return;
+    }
+    if (!RecordGroupRect(mapped)) {
+      return;
+    }
+    const auto [clip_first, clip_count] = EmitClips();
+    DenialFlutterDirectShape s = {};
+    s.kind = 0;
+    s.aa = paint_.aa ? 1u : 0u;
+    s.clip_first = clip_first;
+    s.clip_count = clip_count;
+    s.rect[0] = mapped.GetLeft();
+    s.rect[1] = mapped.GetTop();
+    s.rect[2] = mapped.GetRight();
+    s.rect[3] = mapped.GetBottom();
+    FillColor(s.rgba, paint_.color);
+    s.opacity = state_.opacity;
+    PushShape(s);
+  }
+
+  void drawRoundRect(const DlRoundRect& rrect) override {
+    if (failed_ || state_.clipped_out) {
+      return;
+    }
+    if (!CheckAxisScale("drawRRect-xform") || !CheckBasePaint("drawRRect")) {
+      return;
+    }
+    const DlRect mapped = MapRect(rrect.GetBounds());
+    if (mapped.IsEmpty()) {
+      return;
+    }
+    const float sx = state_.matrix.m[0];
+    const float sy = state_.matrix.m[5];
+    const auto& r = rrect.GetRadii();
+    float radii[8] = {
+        r.top_left.width * sx,     r.top_left.height * sy,
+        r.top_right.width * sx,    r.top_right.height * sy,
+        r.bottom_right.width * sx, r.bottom_right.height * sy,
+        r.bottom_left.width * sx,  r.bottom_left.height * sy,
+    };
+
+    if (paint_.has_blur_mask) {
+      if (paint_.style != DlDrawStyle::kFill || paint_.linear_grad != nullptr) {
+        Fail("rrect-blur-attr");
+        return;
+      }
+      const float sigma = SceneBlurSigma();
+      if (sigma <= 0.0f || sigma > 24.0f) {
+        Fail("rrect-blur-sigma");
+        return;
+      }
+      float rmin = radii[0];
+      float rmax = radii[0];
+      for (float v : radii) {
+        rmin = std::min(rmin, v);
+        rmax = std::max(rmax, v);
+      }
+      if (rmax - rmin > 0.5f) {
+        Fail("rrect-blur-nonuniform");
+        return;
+      }
+      const float pad = std::ceil(sigma * 3.0f) + 1.0f;
+      if (!RecordGroupRect(mapped.Expand(pad))) {
+        return;
+      }
+      const auto [clip_first, clip_count] = EmitClips();
+      DenialFlutterDirectShape s = {};
+      s.kind = 4;
+      s.aa = 1u;
+      s.clip_first = clip_first;
+      s.clip_count = clip_count;
+      s.rect[0] = mapped.GetLeft();
+      s.rect[1] = mapped.GetTop();
+      s.rect[2] = mapped.GetRight();
+      s.rect[3] = mapped.GetBottom();
+      for (int i = 0; i < 8; ++i) {
+        s.radii[i] = 0.5f * (rmin + rmax);
+      }
+      FillColor(s.rgba, paint_.color);
+      s.blur_sigma = sigma;
+      s.opacity = state_.opacity;
+      PushShape(s);
+      return;
+    }
+
+    float stroke_w = 0.0f;
+    if (paint_.style == DlDrawStyle::kStroke) {
+      if (paint_.linear_grad != nullptr) {
+        Fail("rrect-stroke-grad");
+        return;
+      }
+      if (paint_.stroke_width <= 0.0f) {
+        Fail("rrect-hairline");
+        return;
+      }
+      if (std::abs(sx - sy) > 1e-3f) {
+        Fail("rrect-stroke-aniso");
+        return;
+      }
+      stroke_w = paint_.stroke_width * sx;
+    } else if (paint_.style != DlDrawStyle::kFill) {
+      Fail("rrect-style");
+      return;
+    }
+
+    const DlRect group_rect =
+        stroke_w > 0.0f ? mapped.Expand(0.5f * stroke_w + 1.0f) : mapped;
+    if (!RecordGroupRect(group_rect)) {
+      return;
+    }
+    const auto [clip_first, clip_count] = EmitClips();
+    DenialFlutterDirectShape s = {};
+    s.kind = 1;
+    s.aa = paint_.aa ? 1u : 0u;
+    s.clip_first = clip_first;
+    s.clip_count = clip_count;
+    s.rect[0] = mapped.GetLeft();
+    s.rect[1] = mapped.GetTop();
+    s.rect[2] = mapped.GetRight();
+    s.rect[3] = mapped.GetBottom();
+    std::memcpy(s.radii, radii, sizeof(radii));
+    s.stroke_width = stroke_w;
+    s.opacity = state_.opacity;
+    if (paint_.linear_grad != nullptr) {
+      if (!EmitLinearGradient(paint_.linear_grad, s)) {
+        return;
+      }
+    } else {
+      FillColor(s.rgba, paint_.color);
+    }
+    PushShape(s);
+  }
+
+  void drawCircle(const DlPoint& center, DlScalar radius) override {
+    if (failed_ || state_.clipped_out) {
+      return;
+    }
+    if (radius <= 0.0f) {
+      return;
+    }
+    if (!CheckAxisScale("drawCircle-xform") || !CheckBasePaint("drawCircle")) {
+      return;
+    }
+    const float sx = state_.matrix.m[0];
+    const float sy = state_.matrix.m[5];
+    if (std::abs(sx - sy) > 1e-3f) {
+      drawOval(DlRect::MakeLTRB(center.x - radius, center.y - radius,
+                                center.x + radius, center.y + radius));
+      return;
+    }
+    if (paint_.has_blur_mask || paint_.linear_grad != nullptr) {
+      Fail("circle-effect");
+      return;
+    }
+    float stroke_w = 0.0f;
+    if (paint_.style == DlDrawStyle::kStroke) {
+      if (paint_.stroke_width <= 0.0f) {
+        Fail("circle-hairline");
+        return;
+      }
+      stroke_w = paint_.stroke_width * sx;
+    } else if (paint_.style != DlDrawStyle::kFill) {
+      Fail("circle-style");
+      return;
+    }
+    const DlPoint c = state_.matrix * center;
+    const float r = radius * sx;
+    const DlRect mapped = DlRect::MakeLTRB(c.x - r, c.y - r, c.x + r, c.y + r);
+    const DlRect group_rect =
+        stroke_w > 0.0f ? mapped.Expand(0.5f * stroke_w + 1.0f) : mapped;
+    if (!RecordGroupRect(group_rect)) {
+      return;
+    }
+    const auto [clip_first, clip_count] = EmitClips();
+    DenialFlutterDirectShape s = {};
+    s.kind = 2;
+    s.aa = paint_.aa ? 1u : 0u;
+    s.clip_first = clip_first;
+    s.clip_count = clip_count;
+    s.rect[0] = mapped.GetLeft();
+    s.rect[1] = mapped.GetTop();
+    s.rect[2] = mapped.GetRight();
+    s.rect[3] = mapped.GetBottom();
+    FillColor(s.rgba, paint_.color);
+    s.stroke_width = stroke_w;
+    s.opacity = state_.opacity;
+    PushShape(s);
+  }
+
+  void drawOval(const DlRect& bounds) override {
+    if (failed_ || state_.clipped_out) {
+      return;
+    }
+    if (!CheckAxisScale("drawOval-xform") || !CheckBasePaint("drawOval")) {
+      return;
+    }
+    if (paint_.has_blur_mask || paint_.linear_grad != nullptr) {
+      Fail("oval-effect");
+      return;
+    }
+    const DlRect mapped = MapRect(bounds);
+    if (mapped.IsEmpty()) {
+      return;
+    }
+    const float sx = state_.matrix.m[0];
+    const float sy = state_.matrix.m[5];
+    float stroke_w = 0.0f;
+    if (paint_.style == DlDrawStyle::kStroke) {
+      if (paint_.stroke_width <= 0.0f) {
+        Fail("oval-hairline");
+        return;
+      }
+      if (std::abs(sx - sy) > 1e-3f) {
+        Fail("oval-stroke-aniso");
+        return;
+      }
+      stroke_w = paint_.stroke_width * sx;
+    } else if (paint_.style != DlDrawStyle::kFill) {
+      Fail("oval-style");
+      return;
+    }
+    const DlRect group_rect =
+        stroke_w > 0.0f ? mapped.Expand(0.5f * stroke_w + 1.0f) : mapped;
+    if (!RecordGroupRect(group_rect)) {
+      return;
+    }
+    const auto [clip_first, clip_count] = EmitClips();
+    DenialFlutterDirectShape s = {};
+    s.kind = 3;
+    s.aa = paint_.aa ? 1u : 0u;
+    s.clip_first = clip_first;
+    s.clip_count = clip_count;
+    s.rect[0] = mapped.GetLeft();
+    s.rect[1] = mapped.GetTop();
+    s.rect[2] = mapped.GetRight();
+    s.rect[3] = mapped.GetBottom();
+    FillColor(s.rgba, paint_.color);
+    s.stroke_width = stroke_w;
+    s.opacity = state_.opacity;
+    PushShape(s);
+  }
+
+  void drawPath(const DlPath& path) override {
+    if (failed_ || state_.clipped_out) {
+      return;
+    }
+    if (!CheckAxisScale("drawPath-xform") || !CheckBasePaint("drawPath")) {
+      return;
+    }
+    if (paint_.style != DlDrawStyle::kFill || paint_.has_blur_mask ||
+        paint_.linear_grad != nullptr) {
+      Fail("drawPath-attr");
+      return;
+    }
+    const DlRect mapped = MapRect(path.GetBounds());
+    if (mapped.IsEmpty()) {
+      return;
+    }
+    const uint32_t edge_first = static_cast<uint32_t>(out_.edges.size());
+    DenialDirectEdgeCollector collector(out_.edges, state_.matrix);
+    impeller::PathTessellator::PathToFilledVertices(
+        path, collector, state_.matrix.GetMaxBasisLengthXY());
+    const uint32_t edge_count =
+        static_cast<uint32_t>(out_.edges.size()) - edge_first;
+    if (edge_count == 0) {
+      return;
+    }
+    if (edge_count > 512) {
+      Fail("drawPath-edges");
+      return;
+    }
+    if (!RecordGroupRect(mapped)) {
+      return;
+    }
+    const auto [clip_first, clip_count] = EmitClips();
+    DenialFlutterDirectShape s = {};
+    s.kind = 5;
+    s.aa = paint_.aa ? 1u : 0u;
+    s.even_odd = path.GetFillType() == DlPathFillType::kOdd ? 1u : 0u;
+    s.clip_first = clip_first;
+    s.clip_count = clip_count;
+    s.edge_first = edge_first;
+    s.edge_count = edge_count;
+    s.rect[0] = mapped.GetLeft();
+    s.rect[1] = mapped.GetTop();
+    s.rect[2] = mapped.GetRight();
+    s.rect[3] = mapped.GetBottom();
+    FillColor(s.rgba, paint_.color);
+    s.opacity = state_.opacity;
+    PushShape(s);
+  }
+
+  void drawImage(const sk_sp<DlImage> image,
+                 const DlPoint& point,
+                 DlImageSampling sampling,
+                 bool render_with_attributes) override {
+    if (!image) {
+      return;
+    }
+    const DlRect src = DlRect::MakeWH(image->width(), image->height());
+    const DlRect dst =
+        DlRect::MakeXYWH(point.x, point.y, image->width(), image->height());
+    drawImageRect(image, src, dst, sampling, render_with_attributes,
+                  DlSrcRectConstraint::kStrict);
+  }
+
+  void drawImageRect(const sk_sp<DlImage> image,
+                     const DlRect& src,
+                     const DlRect& dst,
+                     DlImageSampling sampling,
+                     bool render_with_attributes,
+                     DlSrcRectConstraint constraint) override {
+    if (failed_ || state_.clipped_out || !image) {
+      return;
+    }
+    if (!CheckAxisScale("drawImage-xform")) {
+      return;
+    }
+    if (sampling == DlImageSampling::kCubic) {
+      Fail("drawImage-cubic");
+      return;
+    }
+    float alpha = state_.opacity;
+    if (render_with_attributes) {
+      if (paint_.blend != DlBlendMode::kSrcOver || paint_.has_color_filter ||
+          paint_.has_image_filter || paint_.has_blur_mask ||
+          paint_.unsupported_mask_filter || paint_.invert_colors) {
+        Fail("drawImage-attr");
+        return;
+      }
+      alpha *= paint_.color.getAlphaF();
+    }
+    const DlRect mapped = MapRect(dst);
+    if (mapped.IsEmpty() || src.IsEmpty()) {
+      return;
+    }
+    const auto* imp_img = image->asImpellerImage();
+    if (!imp_img) {
+      Fail("drawImage-non-impeller");
+      return;
+    }
+    std::shared_ptr<impeller::Texture> tex =
+        imp_img->GetImpellerTexture(context_);
+    const std::optional<uint32_t> image_idx = BorrowTexture(tex, /*allow_r8=*/false);
+    if (!image_idx.has_value()) {
+      Fail("drawImage-tex");
+      return;
+    }
+    if (!RecordGroupRect(mapped)) {
+      return;
+    }
+    const auto [clip_first, clip_count] = EmitClips();
+    DenialFlutterDirectTexQuad q = {};
+    q.mode = 0;
+    q.image_idx = *image_idx;
+    q.nearest = (sampling == DlImageSampling::kNearestNeighbor) ? 1u : 0u;
+    q.strict = (constraint == DlSrcRectConstraint::kStrict) ? 1u : 0u;
+    q.clip_first = clip_first;
+    q.clip_count = clip_count;
+    q.dst[0] = mapped.GetLeft();
+    q.dst[1] = mapped.GetTop();
+    q.dst[2] = mapped.GetRight();
+    q.dst[3] = mapped.GetBottom();
+    q.src[0] = src.GetLeft();
+    q.src[1] = src.GetTop();
+    q.src[2] = src.GetRight();
+    q.src[3] = src.GetBottom();
+    q.rgba[0] = 1.0f;
+    q.rgba[1] = 1.0f;
+    q.rgba[2] = 1.0f;
+    q.rgba[3] = alpha;
+    PushTexQuad(q);
+  }
+
+  void drawText(const std::shared_ptr<DlText>& text,
+                DlScalar x,
+                DlScalar y) override {
+    if (failed_ || state_.clipped_out || !text) {
+      return;
+    }
+    if (!CheckAxisScale("drawText-xform") || !CheckBasePaint("drawText")) {
+      return;
+    }
+    if (paint_.style != DlDrawStyle::kFill || paint_.linear_grad != nullptr) {
+      Fail("drawText-attr");
+      return;
+    }
+    float blur_sigma = 0.0f;
+    if (paint_.has_blur_mask) {
+      blur_sigma = SceneBlurSigma();
+      if (blur_sigma <= 0.0f || blur_sigma > 10.0f) {
+        Fail("drawText-blur-sigma");
+        return;
+      }
+    }
+    std::shared_ptr<impeller::TextFrame> frame = text->GetTextFrame();
+    if (!frame || frame->GetRuns().empty()) {
+      return;
+    }
+    const float max_scale = state_.matrix.GetMaxBasisLengthXY();
+    for (const impeller::TextRun& run : frame->GetRuns()) {
+      if (run.GetFont().GetMetrics().point_size * max_scale > 250.0f) {
+        Fail("drawText-huge");
+        return;
+      }
+    }
+    DlRect mapped = MapRect(frame->GetBounds().Shift(x, y));
+    if (blur_sigma > 0.0f) {
+      mapped = mapped.Expand(std::ceil(blur_sigma * 3.0f) + 1.0f);
+    }
+    if (!RecordGroupRect(mapped)) {
+      return;
+    }
+    const auto [clip_first, clip_count] = EmitClips();
+    const size_t step_idx = out_.steps.size();
+    out_.steps.push_back({1u, 0u, 0u, 0u, 0u});
+
+    PendingText pt;
+    pt.frame = std::move(frame);
+    pt.x = x;
+    pt.y = y;
+    pt.matrix = state_.matrix;
+    FillColor(pt.rgba, paint_.color);
+    pt.rgba[3] *= state_.opacity;
+    pt.blur_sigma = blur_sigma;
+    pt.clip_first = clip_first;
+    pt.clip_count = clip_count;
+    pt.step_idx = step_idx;
+    pending_texts_.push_back(std::move(pt));
+  }
+
+  void drawDisplayList(const sk_sp<DisplayList> display_list,
+                       DlScalar opacity) override {
+    if (failed_ || state_.clipped_out || !display_list || opacity <= 0.0f) {
+      return;
+    }
+    if (nested_depth_ >= 16) {
+      Fail("dl-depth");
+      return;
+    }
+    state_stack_.push_back(state_);
+    const PaintState saved_paint = paint_;
+    paint_ = PaintState{};
+    if (opacity < 1.0f) {
+      state_.opacity *= opacity;
+      state_.pushed_layer_group = true;
+      layer_groups_.emplace_back();
+    } else {
+      state_.pushed_layer_group = false;
+    }
+    ++nested_depth_;
+    display_list->Dispatch(*this);
+    --nested_depth_;
+    paint_ = saved_paint;
+    restore();
+  }
+
+  // Unsupported ops: fail cleanly so Impeller renders the slice --------------
+  void drawColor(DlColor, DlBlendMode) override { Fail("drawColor"); }
+  void drawPaint() override { Fail("drawPaint"); }
+  void drawLine(const DlPoint&, const DlPoint&) override { Fail("drawLine"); }
+  void drawDashedLine(const DlPoint&,
+                      const DlPoint&,
+                      DlScalar,
+                      DlScalar) override {
+    Fail("drawDashedLine");
+  }
+  void drawRoundSuperellipse(const DlRoundSuperellipse&) override {
+    Fail("drawRSE");
+  }
+  void drawDiffRoundRect(const DlRoundRect&, const DlRoundRect&) override {
+    Fail("drawDiffRRect");
+  }
+  void drawArc(const DlRect&, DlScalar, DlScalar, bool) override {
+    Fail("drawArc");
+  }
+  void drawImageNine(const sk_sp<DlImage>,
+                     const DlIRect&,
+                     const DlRect&,
+                     DlFilterMode,
+                     bool) override {
+    Fail("drawImageNine");
+  }
+  void drawAtlas(const sk_sp<DlImage>,
+                 const DlRSTransform[],
+                 const DlRect[],
+                 const DlColor[],
+                 int,
+                 DlBlendMode,
+                 DlImageSampling,
+                 const DlRect*,
+                 bool) override {
+    Fail("drawAtlas");
+  }
+  void drawPoints(DlPointMode, uint32_t, const DlPoint[]) override {
+    Fail("drawPoints");
+  }
+  void drawVertices(const std::shared_ptr<DlVertices>&, DlBlendMode) override {
+    Fail("drawVertices");
+  }
+  void drawShadow(const DlPath&,
+                  const DlColor,
+                  const DlScalar,
+                  bool,
+                  DlScalar) override {
+    Fail("drawShadow");
+  }
+
+ private:
+  struct PaintState {
+    bool aa = false;
+    DlDrawStyle style = DlDrawStyle::kFill;
+    DlColor color = DlColor::kBlack();
+    DlScalar stroke_width = 0.0f;
+    DlStrokeCap stroke_cap = DlStrokeCap::kButt;
+    DlStrokeJoin stroke_join = DlStrokeJoin::kMiter;
+    DlBlendMode blend = DlBlendMode::kSrcOver;
+    const DlLinearGradientColorSource* linear_grad = nullptr;
+    bool other_color_source = false;
+    bool has_color_filter = false;
+    bool has_image_filter = false;
+    bool invert_colors = false;
+    bool has_blur_mask = false;
+    float blur_sigma = 0.0f;
+    bool blur_respect_ctm = true;
+    bool unsupported_mask_filter = false;
+  };
+
+  struct SaveState {
+    DlMatrix matrix;
+    bool non_axis_transform = false;
+    bool clipped_out = false;
+    float opacity = 1.0f;
+    bool pushed_layer_group = false;
+    std::vector<DenialFlutterDirectClip> clips;
+  };
+
+  struct LayerGroup {
+    std::vector<DlRect> rects;
+    DlRect union_rect;
+    bool has_union = false;
+  };
+
+  struct PendingText {
+    std::shared_ptr<impeller::TextFrame> frame;
+    float x = 0.0f;
+    float y = 0.0f;
+    DlMatrix matrix;
+    float rgba[4] = {1, 1, 1, 1};
+    float blur_sigma = 0.0f;
+    uint32_t clip_first = 0;
+    uint32_t clip_count = 0;
+    size_t step_idx = 0;
+  };
+
+  void Fail(const char* reason) {
+    if (!failed_) {
+      failed_ = true;
+      fail_reason_ = reason;
+    }
+  }
+
+  bool CheckAxisScale(const char* reason) {
+    if (state_.non_axis_transform || !state_.matrix.IsTranslationScaleOnly() ||
+        state_.matrix.m[0] <= 0.0f || state_.matrix.m[5] <= 0.0f) {
+      Fail(reason);
+      return false;
+    }
+    return true;
+  }
+
+  bool CheckBasePaint(const char* op) {
+    if (paint_.blend != DlBlendMode::kSrcOver) {
+      Fail("blend-mode");
+      return false;
+    }
+    if (paint_.has_color_filter) {
+      Fail("color-filter");
+      return false;
+    }
+    if (paint_.has_image_filter) {
+      Fail("image-filter");
+      return false;
+    }
+    if (paint_.unsupported_mask_filter) {
+      Fail("mask-filter");
+      return false;
+    }
+    if (paint_.other_color_source) {
+      Fail("color-source");
+      return false;
+    }
+    if (paint_.invert_colors) {
+      Fail("invert-colors");
+      return false;
+    }
+    return true;
+  }
+
+  float SceneBlurSigma() const {
+    if (!paint_.blur_respect_ctm) {
+      return paint_.blur_sigma;
+    }
+    return paint_.blur_sigma * state_.matrix.GetMaxBasisLengthXY();
+  }
+
+  DlRect MapRect(const DlRect& rect) const {
+    return rect.TransformAndClipBounds(state_.matrix);
+  }
+
+  static void FillColor(float out[4], DlColor c) {
+    out[0] = c.getRedF();
+    out[1] = c.getGreenF();
+    out[2] = c.getBlueF();
+    out[3] = c.getAlphaF();
+  }
+
+  bool RecordGroupRect(const DlRect& rect) {
+    if (layer_groups_.empty() || rect.IsEmpty()) {
+      return true;
+    }
+    LayerGroup& g = layer_groups_.back();
+    for (const DlRect& prev : g.rects) {
+      if (prev.IntersectsWithRect(rect)) {
+        Fail("saveLayer-overlap");
+        return false;
+      }
+    }
+    g.rects.push_back(rect);
+    g.union_rect = g.has_union ? g.union_rect.Union(rect) : rect;
+    g.has_union = true;
+    return true;
+  }
+
+  std::pair<uint32_t, uint32_t> EmitClips() {
+    if (state_.clips.empty()) {
+      return {0u, 0u};
+    }
+    if (has_last_clips_ && DenialClipVecEqual(state_.clips, last_clips_)) {
+      return {last_clip_first_, last_clip_count_};
+    }
+    const uint32_t first = static_cast<uint32_t>(out_.clips.size());
+    const uint32_t count = static_cast<uint32_t>(state_.clips.size());
+    out_.clips.insert(out_.clips.end(), state_.clips.begin(),
+                      state_.clips.end());
+    last_clips_ = state_.clips;
+    last_clip_first_ = first;
+    last_clip_count_ = count;
+    has_last_clips_ = true;
+    return {first, count};
+  }
+
+  void EmitPathClip(const impeller::PathSource& source, const DlRect& bounds) {
+    const DlRect mapped = MapRect(bounds);
+    if (mapped.IsEmpty()) {
+      state_.clipped_out = true;
+      return;
+    }
+    const uint32_t edge_first = static_cast<uint32_t>(out_.edges.size());
+    DenialDirectEdgeCollector collector(out_.edges, state_.matrix);
+    impeller::PathTessellator::PathToFilledVertices(
+        source, collector, state_.matrix.GetMaxBasisLengthXY());
+    const uint32_t edge_count =
+        static_cast<uint32_t>(out_.edges.size()) - edge_first;
+    if (edge_count == 0) {
+      state_.clipped_out = true;
+      return;
+    }
+    if (edge_count > 256) {
+      Fail("clipPath-edges");
+      return;
+    }
+    DenialFlutterDirectClip c = {};
+    c.kind = 3;
+    c.even_odd = source.GetFillType() == impeller::FillType::kOdd ? 1u : 0u;
+    c.edge_first = edge_first;
+    c.edge_count = edge_count;
+    c.rect[0] = mapped.GetLeft();
+    c.rect[1] = mapped.GetTop();
+    c.rect[2] = mapped.GetRight();
+    c.rect[3] = mapped.GetBottom();
+    state_.clips.push_back(c);
+  }
+
+  bool EmitLinearGradient(const DlLinearGradientColorSource* lg,
+                          DenialFlutterDirectShape& s) {
+    const int n = lg->stop_count();
+    if (n < 2 || n > 32) {
+      Fail("grad-stops");
+      return false;
+    }
+    DlPoint p0 = lg->start_point();
+    DlPoint p1 = lg->end_point();
+    if (const DlMatrix* local = lg->matrix_ptr()) {
+      p0 = *local * p0;
+      p1 = *local * p1;
+    }
+    p0 = state_.matrix * p0;
+    p1 = state_.matrix * p1;
+
+    const uint32_t g_first = static_cast<uint32_t>(out_.grad_stops.size());
+    const DlColor* colors = lg->colors();
+    const float* stops = lg->stops();
+    for (int i = 0; i < n; ++i) {
+      DenialFlutterDirectGradStop gs = {};
+      FillColor(gs.rgba, colors[i]);
+      gs.stop = stops[i];
+      out_.grad_stops.push_back(gs);
+    }
+    s.tile_mode = static_cast<uint32_t>(lg->tile_mode());
+    s.grad_first = g_first;
+    s.grad_count = static_cast<uint32_t>(n);
+    s.grad_pts[0] = p0.x;
+    s.grad_pts[1] = p0.y;
+    s.grad_pts[2] = p1.x;
+    s.grad_pts[3] = p1.y;
+    s.rgba[3] = paint_.color.getAlphaF();
+    return true;
+  }
+
+  std::optional<uint32_t> BorrowTexture(
+      const std::shared_ptr<impeller::Texture>& tex,
+      bool allow_r8) {
+    if (!tex) {
+      return std::nullopt;
+    }
+    const auto& desc = tex->GetTextureDescriptor();
+    if (desc.size.width <= 0 || desc.size.height <= 0 ||
+        desc.sample_count != impeller::SampleCount::kCount1) {
+      return std::nullopt;
+    }
+    const bool fmt_ok =
+        desc.format == impeller::PixelFormat::kR8G8B8A8UNormInt ||
+        desc.format == impeller::PixelFormat::kB8G8R8A8UNormInt ||
+        (allow_r8 && (desc.format == impeller::PixelFormat::kR8UNormInt ||
+                      desc.format == impeller::PixelFormat::kA8UNormInt));
+    if (!fmt_ok) {
+      return std::nullopt;
+    }
+    const auto& tex_vk = impeller::TextureVK::Cast(*tex);
+    if (!tex_vk.GetImage() || !tex_vk.GetImageView() ||
+        tex_vk.GetLayout() != impeller::vk::ImageLayout::eShaderReadOnlyOptimal) {
+      return std::nullopt;
+    }
+    for (size_t i = 0; i < out_.textures.size(); ++i) {
+      if (out_.textures[i].get() == tex.get()) {
+        return static_cast<uint32_t>(i);
+      }
+    }
+    const uint32_t idx = static_cast<uint32_t>(out_.textures.size());
+    out_.textures.push_back(tex);
+    return idx;
+  }
+
+  void PushShape(const DenialFlutterDirectShape& s) {
+    const uint32_t idx = static_cast<uint32_t>(out_.shapes.size());
+    out_.shapes.push_back(s);
+    if (!out_.steps.empty() && out_.steps.back().is_tex == 0 &&
+        out_.steps.back().first + out_.steps.back().count == idx) {
+      out_.steps.back().count += 1;
+    } else {
+      out_.steps.push_back({0u, 0u, 0u, idx, 1u});
+    }
+  }
+
+  void PushTexQuad(const DenialFlutterDirectTexQuad& q) {
+    const uint32_t idx = static_cast<uint32_t>(out_.tex_quads.size());
+    out_.tex_quads.push_back(q);
+    if (!out_.steps.empty() && out_.steps.back().is_tex == 1 &&
+        out_.steps.back().image_idx == q.image_idx &&
+        out_.steps.back().nearest == q.nearest &&
+        out_.steps.back().first + out_.steps.back().count == idx) {
+      out_.steps.back().count += 1;
+    } else {
+      out_.steps.push_back({1u, q.image_idx, q.nearest, idx, 1u});
+    }
+  }
+
+  bool ResolveTexts(bool* atlas_touched) {
+    if (pending_texts_.empty()) {
+      return true;
+    }
+    auto lazy_atlas = content_context_.GetLazyGlyphAtlas();
+    if (!lazy_atlas) {
+      Fail("text-no-atlas");
+      return false;
+    }
+    bool need_alpha = false;
+    bool need_color = false;
+    for (const PendingText& pt : pending_texts_) {
+      const impeller::Color c(pt.rgba[0], pt.rgba[1], pt.rgba[2], pt.rgba[3]);
+      impeller::GlyphProperties props;
+      if (pt.frame->HasColor()) {
+        props.tone_or_color = c.WithAlpha(1.0f);
+        need_color = true;
+      } else {
+        props.tone_or_color = impeller::GlyphProperties::ComputeTone(c);
+        need_alpha = true;
+      }
+      lazy_atlas->AddTextFrame(pt.frame, impeller::Point(pt.x, pt.y), pt.matrix,
+                               props);
+    }
+
+    std::shared_ptr<impeller::GlyphAtlas> alpha_atlas;
+    std::shared_ptr<impeller::GlyphAtlas> color_atlas;
+    std::optional<uint32_t> alpha_img_idx;
+    std::optional<uint32_t> color_img_idx;
+    uint32_t alpha_use_alpha_ch = 0;
+
+    if (need_alpha) {
+      alpha_atlas = lazy_atlas->CreateOrGetGlyphAtlas(
+          *context_, content_context_.GetTransientsDataBuffer(),
+          impeller::GlyphAtlas::Type::kAlphaBitmap);
+      if (atlas_touched) {
+        *atlas_touched = true;
+      }
+      if (!alpha_atlas || !alpha_atlas->IsValid() || !alpha_atlas->GetTexture()) {
+        lazy_atlas->ResetTextFrames();
+        Fail("text-alpha-atlas");
+        return false;
+      }
+      alpha_img_idx = BorrowTexture(alpha_atlas->GetTexture(), /*allow_r8=*/true);
+      if (!alpha_img_idx.has_value()) {
+        lazy_atlas->ResetTextFrames();
+        Fail("text-alpha-tex");
+        return false;
+      }
+      alpha_use_alpha_ch =
+          alpha_atlas->GetTexture()->GetTextureDescriptor().format ==
+                  impeller::PixelFormat::kA8UNormInt
+              ? 1u
+              : 0u;
+    }
+    if (need_color) {
+      color_atlas = lazy_atlas->CreateOrGetGlyphAtlas(
+          *context_, content_context_.GetTransientsDataBuffer(),
+          impeller::GlyphAtlas::Type::kColorBitmap);
+      if (atlas_touched) {
+        *atlas_touched = true;
+      }
+      if (!color_atlas || !color_atlas->IsValid() || !color_atlas->GetTexture()) {
+        lazy_atlas->ResetTextFrames();
+        Fail("text-color-atlas");
+        return false;
+      }
+      color_img_idx = BorrowTexture(color_atlas->GetTexture(), /*allow_r8=*/false);
+      if (!color_img_idx.has_value()) {
+        lazy_atlas->ResetTextFrames();
+        Fail("text-color-tex");
+        return false;
+      }
+    }
+    lazy_atlas->ResetTextFrames();
+
+    for (const PendingText& pt : pending_texts_) {
+      const bool is_color = pt.frame->HasColor();
+      const std::shared_ptr<impeller::GlyphAtlas>& atlas =
+          is_color ? color_atlas : alpha_atlas;
+      const uint32_t img_idx = is_color ? *color_img_idx : *alpha_img_idx;
+      const impeller::Matrix frame_transform =
+          pt.matrix * impeller::Matrix::MakeTranslation({pt.x, pt.y, 0});
+      const impeller::Rational rounded_scale =
+          impeller::TextFrame::RoundScaledFontSize(
+              frame_transform.GetMaxBasisLengthXY());
+      const float inv_rounded_scale =
+          static_cast<float>(rounded_scale.Invert());
+      const impeller::Matrix basis_transform = frame_transform.Basis();
+      impeller::Matrix unscaled_basis =
+          basis_transform *
+          impeller::Matrix::MakeScale({inv_rounded_scale, inv_rounded_scale, 1});
+      unscaled_basis.m[0] = DenialAttractToOne(unscaled_basis.m[0]);
+      unscaled_basis.m[5] = DenialAttractToOne(unscaled_basis.m[5]);
+      const impeller::Point screen_offset =
+          frame_transform * impeller::Point(0, 0);
+
+      const float sx = frame_transform.GetBasisX().GetLength();
+      const float sy = frame_transform.GetBasisY().GetLength();
+      const float ratio = (sx > sy) ? sx / std::max(sy, 0.001f)
+                                    : sy / std::max(sx, 0.001f);
+      const bool nearest = (pt.blur_sigma <= 0.0f) && (ratio <= 1.15f);
+      const bool gamma_correct =
+          !is_color && pt.blur_sigma <= 0.0f &&
+          pt.frame->GetEnableGammaCorrection().value_or(true);
+
+      const impeller::Color c(pt.rgba[0], pt.rgba[1], pt.rgba[2], pt.rgba[3]);
+      impeller::GlyphProperties props;
+      if (is_color) {
+        props.tone_or_color = c.WithAlpha(1.0f);
+      } else {
+        props.tone_or_color = impeller::GlyphProperties::ComputeTone(c);
+      }
+
+      const uint32_t q_first = static_cast<uint32_t>(out_.tex_quads.size());
+      for (const impeller::TextRun& run : pt.frame->GetRuns()) {
+        const impeller::Font& font = run.GetFont();
+        const impeller::ScaledFont scaled_font{.font = font,
+                                               .scale = rounded_scale};
+        const impeller::FontGlyphAtlas* font_atlas =
+            atlas->GetFontGlyphAtlas(scaled_font);
+        if (!font_atlas) {
+          Fail("text-missing-font");
+          return false;
+        }
+        impeller::Point subpixel_adj(0.5f, 0.5f);
+        switch (font.GetAxisAlignment()) {
+          case impeller::AxisAlignment::kNone:
+            break;
+          case impeller::AxisAlignment::kX:
+            subpixel_adj.x = 0.125f;
+            break;
+          case impeller::AxisAlignment::kY:
+            subpixel_adj.y = 0.125f;
+            break;
+          case impeller::AxisAlignment::kAll:
+            subpixel_adj.x = 0.125f;
+            subpixel_adj.y = 0.125f;
+            break;
+        }
+        for (const impeller::TextRun::GlyphPosition& gp :
+             run.GetGlyphPositions()) {
+          const impeller::SubpixelPosition subpixel =
+              impeller::TextFrame::ComputeSubpixelPosition(
+                  gp, font.GetAxisAlignment(), frame_transform);
+          const impeller::SubpixelGlyph sg(gp.glyph, subpixel, props);
+          const auto maybe_fb = font_atlas->FindGlyphBounds(sg);
+          if (!maybe_fb.has_value() || maybe_fb->is_placeholder) {
+            continue;
+          }
+          const impeller::FrameBounds& fb = *maybe_fb;
+          const impeller::Point unrounded =
+              unscaled_basis * fb.glyph_bounds.GetLeftTop() +
+              (basis_transform * gp.position);
+          const impeller::Point origin =
+              (screen_offset + unrounded + subpixel_adj).Floor();
+          const impeller::Point p0 = origin.Round();
+          const impeller::Point p1 =
+              (origin + unscaled_basis *
+                            impeller::Point(fb.glyph_bounds.GetSize().width,
+                                            fb.glyph_bounds.GetSize().height))
+                  .Round();
+
+          DenialFlutterDirectTexQuad q = {};
+          q.mode = pt.blur_sigma > 0.0f ? 3u : (is_color ? 2u : 1u);
+          q.image_idx = img_idx;
+          q.nearest = nearest ? 1u : 0u;
+          q.strict = 1u;
+          q.clip_first = pt.clip_first;
+          q.clip_count = pt.clip_count;
+          q.use_alpha_channel = is_color ? 0u : alpha_use_alpha_ch;
+          q.gamma_correct = gamma_correct ? 1u : 0u;
+          q.dst[0] = p0.x;
+          q.dst[1] = p0.y;
+          q.dst[2] = p1.x;
+          q.dst[3] = p1.y;
+          q.src[0] = fb.atlas_bounds.GetLeft();
+          q.src[1] = fb.atlas_bounds.GetTop();
+          q.src[2] = fb.atlas_bounds.GetRight();
+          q.src[3] = fb.atlas_bounds.GetBottom();
+          std::memcpy(q.rgba, pt.rgba, sizeof(q.rgba));
+          q.blur_sigma = pt.blur_sigma;
+          out_.tex_quads.push_back(q);
+        }
+      }
+      const uint32_t q_count =
+          static_cast<uint32_t>(out_.tex_quads.size()) - q_first;
+      out_.steps[pt.step_idx] = {1u, img_idx, nearest ? 1u : 0u, q_first,
+                                 q_count};
+    }
+    return true;
+  }
+
+  impeller::ContentContext& content_context_;
+  const std::shared_ptr<impeller::Context>& context_;
+  DlRect slice_bounds_;
+  PaintState paint_;
+  SaveState state_;
+  std::vector<SaveState> state_stack_;
+  std::vector<LayerGroup> layer_groups_;
+  std::vector<DenialFlutterDirectClip> last_clips_;
+  uint32_t last_clip_first_ = 0;
+  uint32_t last_clip_count_ = 0;
+  bool has_last_clips_ = false;
+  int nested_depth_ = 0;
+  bool failed_ = false;
+  const char* fail_reason_ = nullptr;
+  DirectSlice out_;
+  std::vector<PendingText> pending_texts_;
+};
+
+bool DenialTryCaptureDirectSlice(
+    impeller::ContentContext& content_context,
+    const std::shared_ptr<impeller::Context>& context,
+    const sk_sp<DisplayList>& display_list,
+    const DlIRect& slice_bounds,
+    EmbedderExternalViewEmbedder::DenialDirectSlice& out,
+    bool* atlas_touched,
+    const char** fail_reason) {
+  DenialDirectSliceCapture capture(content_context, context, slice_bounds);
+  display_list->Dispatch(capture);
+  if (!capture.Finalize(out, atlas_touched)) {
+    if (fail_reason) {
+      *fail_reason = capture.fail_reason() ? capture.fail_reason() : "unknown";
+    }
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+#endif  // IMPELLER_SUPPORTS_RENDERING && SHELL_ENABLE_VULKAN
 
 EmbedderExternalViewEmbedder::~EmbedderExternalViewEmbedder() = default;
 
@@ -3668,14 +5138,21 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
       // save layer with it. Mirrored rows break pixel-centre ties the other
       // way, which moved single-sample edges on a half pixel by a row.
       const bool bottom_up = gles && !msaa;
+      const bool can_direct =
+          denial_direct_draw_enabled_ && !gles && denial_ticket_ != 0 &&
+          denial_vulkan_fallback_ && denial_composer_ineligible_ == nullptr;
       const auto matches_exact = [&](const DenialSlice& prev) {
-        return prev.storage.image && prev.display_list &&
-               prev.bounds == *bounds &&
-               prev.transformation == pending_surface_transformation_ &&
-               prev.msaa == msaa &&
+        if (!prev.display_list || prev.bounds != *bounds ||
+            prev.transformation != pending_surface_transformation_ ||
+            prev.msaa != msaa || !prev.display_list->Equals(display_list)) {
+          return false;
+        }
+        if (prev.direct.has_value()) {
+          return can_direct;
+        }
+        return prev.storage.image &&
                (!prev.placement.has_value() || prev.placement->solid ||
                 prev.placement->exact) &&
-               prev.display_list->Equals(display_list) &&
                (denial_ticket_ == 0 || prev.storage.composer_key.has_value());
       };
       // 1. Try exact reuse: check the same index first (O(1) fast path), then
@@ -3865,6 +5342,16 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
         }
       }
       if (reuse) {
+        if (denial_direct_audit_enabled_) {
+          ++denial_direct_audit_.total_slices;
+          if (slot.direct.has_value()) {
+            ++denial_direct_audit_.direct_slices;
+            ++denial_direct_audit_.direct_reused;
+            denial_direct_audit_.direct_shapes += slot.direct->shapes.size();
+            denial_direct_audit_.direct_tex_quads +=
+                slot.direct->tex_quads.size();
+          }
+        }
         if (denial_dl_op_audit_enabled_) {
           DenialAuditSliceOps(display_list, *bounds,
                               pending_surface_transformation_,
@@ -3914,6 +5401,63 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
         }
         continue;
       }
+#if defined(SHELL_ENABLE_VULKAN)
+      if (can_direct) {
+        DenialDirectSlice captured;
+        bool atlas_touched = false;
+        const char* fail_reason = nullptr;
+        const bool ok = DenialTryCaptureDirectSlice(
+            content_context, context, display_list, *bounds, captured,
+            &atlas_touched, &fail_reason);
+        if (atlas_touched) {
+          slices_rendered = true;
+        }
+        if (ok) {
+          if (audit) {
+            if (!slot.storage.image || !slot.display_list) {
+              --audit->rendered_new;
+            } else if (slot.bounds != *bounds) {
+              --audit->rendered_bounds;
+            } else {
+              --audit->rendered_content;
+            }
+          }
+          if (slot.placement.has_value()) {
+            representation_damage.push_back(slot.bounds);
+            representation_damage.push_back(*bounds);
+          }
+          slot.storage = {};
+          slot.group_items.clear();
+          slot.picture_clip.reset();
+          slot.placement.reset();
+          slot.solid_rgb.reset();
+          slot.placed_still_frames = 0;
+          if (denial_direct_audit_enabled_) {
+            ++denial_direct_audit_.total_slices;
+            ++denial_direct_audit_.direct_slices;
+            denial_direct_audit_.direct_shapes += captured.shapes.size();
+            denial_direct_audit_.direct_tex_quads += captured.tex_quads.size();
+          }
+          slot.direct = std::move(captured);
+          slot.display_list = display_list;
+          slot.bounds = *bounds;
+          slot.transformation = pending_surface_transformation_;
+          slot.msaa = msaa;
+          if (denial_dl_op_audit_enabled_) {
+            DenialAuditSliceOps(display_list, *bounds,
+                                pending_surface_transformation_,
+                                /*rendered=*/false, fml::TimeDelta::Zero());
+          }
+          continue;
+        }
+        if (denial_direct_audit_enabled_) {
+          ++denial_direct_audit_.total_slices;
+          ++denial_direct_audit_.fallback_slices;
+          ++denial_direct_audit_
+                .fallback_reasons[fail_reason ? fail_reason : "unknown"];
+        }
+      }
+#endif  // SHELL_ENABLE_VULKAN
       const bool moved = same_picture &&
                          (!DenialSamePlace(slot.picture_matrix, picture_matrix,
                                            group_bounds) ||
@@ -4072,6 +5616,7 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
         // The slot's content is replaced either way; drop it first so a
         // failure never leaves stale content marked reusable.
         slot.display_list.reset();
+        slot.direct.reset();
         slot.group_items.clear();
         slot.picture_clip.reset();
         slot.placement.reset();
@@ -4179,7 +5724,7 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
       view_slices.composer_engine_slots =
           denial_scene_composer_.has_value() &&
           std::any_of(slices.begin(), slices.end(), [](const DenialSlice& s) {
-            return !s.storage.composer_key.has_value();
+            return !s.direct.has_value() && !s.storage.composer_key.has_value();
           });
     }
     if (composed) {
@@ -4227,6 +5772,9 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
       view_slices.transformation = pending_surface_transformation_;
       if (denial_dl_op_audit_enabled_) {
         DenialMaybeLogDlOpCensus();
+      }
+      if (denial_direct_audit_enabled_) {
+        DenialMaybeLogDirectAudit();
       }
     } else {
       entries.clear();
@@ -4399,6 +5947,16 @@ bool EmbedderExternalViewEmbedder::DenialComposeEntries(
       continue;
     }
     const DenialSlice& slot = view.slots[entry.slice.value()];
+    if (slot.direct.has_value() && !slot.storage.image) {
+      if (slot.display_list) {
+        composition.Save();
+        composition.TransformReset();
+        composition.Transform(slot.transformation);
+        composition.DrawDisplayList(slot.display_list);
+        composition.Restore();
+      }
+      continue;
+    }
     // Slices hold target pixels (DenialRenderSlice). Inside an open material
     // the replayed mutators are active, so copy them in target space.
     composition.Save();
@@ -4970,7 +6528,61 @@ bool EmbedderExternalViewEmbedder::DenialStageScene(
     DenialFlutterSceneEntry out = {};
     out.struct_size = sizeof(out);
     if (entry.slice.has_value()) {
-      const DenialSlice& slot = view.slots[entry.slice.value()];
+      DenialSlice& slot = view.slots[entry.slice.value()];
+#if defined(SHELL_ENABLE_VULKAN)
+      if (slot.direct.has_value()) {
+        DenialDirectSlice& ds = *slot.direct;
+        ds.image_descs.resize(ds.textures.size());
+        for (size_t ti = 0; ti < ds.textures.size(); ++ti) {
+          const auto& tex = ds.textures[ti];
+          const auto& tex_vk = impeller::TextureVK::Cast(*tex);
+          const auto& desc = tex->GetTextureDescriptor();
+          DenialFlutterDirectImage di = {};
+          di.image = reinterpret_cast<uint64_t>(
+              static_cast<VkImage>(tex_vk.GetImage()));
+          di.image_view = reinterpret_cast<uint64_t>(
+              static_cast<VkImageView>(tex_vk.GetImageView()));
+          di.format =
+              static_cast<uint32_t>(impeller::ToVKImageFormat(desc.format));
+          di.layout = static_cast<uint32_t>(tex_vk.GetLayout());
+          di.width = static_cast<uint32_t>(desc.size.width);
+          di.height = static_cast<uint32_t>(desc.size.height);
+          di.content_id = reinterpret_cast<uint64_t>(tex.get());
+          di.retain = DenialDirectTextureRetain;
+          di.release = DenialDirectTextureRelease;
+          di.user_data = static_cast<void*>(&ds.textures[ti]);
+          ds.image_descs[ti] = di;
+        }
+        ds.raw = {};
+        ds.raw.struct_size = sizeof(DenialFlutterDirectSlice);
+        ds.raw.shape_count = ds.shapes.size();
+        ds.raw.shapes = ds.shapes.empty() ? nullptr : ds.shapes.data();
+        ds.raw.grad_stop_count = ds.grad_stops.size();
+        ds.raw.grad_stops =
+            ds.grad_stops.empty() ? nullptr : ds.grad_stops.data();
+        ds.raw.clip_count = ds.clips.size();
+        ds.raw.clips = ds.clips.empty() ? nullptr : ds.clips.data();
+        ds.raw.edge_count = ds.edges.size();
+        ds.raw.edges = ds.edges.empty()
+                           ? nullptr
+                           : reinterpret_cast<const float (*)[4]>(
+                                 ds.edges.data());
+        ds.raw.tex_quad_count = ds.tex_quads.size();
+        ds.raw.tex_quads =
+            ds.tex_quads.empty() ? nullptr : ds.tex_quads.data();
+        ds.raw.image_count = ds.image_descs.size();
+        ds.raw.images =
+            ds.image_descs.empty() ? nullptr : ds.image_descs.data();
+        ds.raw.step_count = ds.steps.size();
+        ds.raw.steps = ds.steps.empty() ? nullptr : ds.steps.data();
+        out.kind = kDenialFlutterSceneEntryDirect;
+        out.direct = &ds.raw;
+        ranges.emplace_back(mutations.size(), 0);
+        entry_paths.emplace_back(path_ranges.size(), 0);
+        entries.push_back(out);
+        continue;
+      }
+#endif  // SHELL_ENABLE_VULKAN
       if (!slot.storage.composer_key.has_value()) {
         unsupported = "engine-owned slice storage";
         break;
@@ -5108,7 +6720,7 @@ bool EmbedderExternalViewEmbedder::DenialStageScene(
     if (out.kind == kDenialFlutterSceneEntrySlice) {
       out.blit_count = ranges[i].second;
       out.blits = out.blit_count ? blits.data() + ranges[i].first : nullptr;
-    } else {
+    } else if (out.kind != kDenialFlutterSceneEntryDirect) {
       out.mutation_count = ranges[i].second;
       out.mutations =
           out.mutation_count ? mutations.data() + ranges[i].first : nullptr;

@@ -2376,6 +2376,10 @@ typedef enum {
   /// kDenialFlutterSceneEntryWindow, and where the client's alpha exceeds the
   /// material's `alpha_threshold`, the material shows through it.
   kDenialFlutterSceneEntryWindowMaterial = 6,
+  /// A direct-drawn UI slice (`direct`): analytical shapes, filled paths,
+  /// images, and glyphs rendered straight into the scanout target by Stagecraft
+  /// without allocating or rasterizing an offscreen slice texture.
+  kDenialFlutterSceneEntryDirect = 7,
 } DenialFlutterSceneEntryKind;
 
 typedef enum {
@@ -2476,6 +2480,97 @@ typedef enum {
   kDenialFlutterSceneSamplingCubic = 3,
 } DenialFlutterSceneSampling;
 
+typedef void* (*DenialFlutterDirectImageRetain)(void* user_data);
+typedef void (*DenialFlutterDirectImageRelease)(void* token);
+
+typedef struct {
+  uint32_t kind;  // 0=rect, 1=rrect, 2=oval, 3=path
+  uint32_t even_odd;
+  uint32_t edge_first;
+  uint32_t edge_count;
+  float rect[4];
+  float radii[8];
+} DenialFlutterDirectClip;
+
+typedef struct {
+  float rgba[4];
+  float stop;
+} DenialFlutterDirectGradStop;
+
+typedef struct {
+  uint32_t kind;  // 0=rect, 1=rrect, 2=circle, 3=oval, 4=rrect_blur, 5=path
+  uint32_t aa;
+  uint32_t even_odd;
+  uint32_t tile_mode;
+  uint32_t clip_first;
+  uint32_t clip_count;
+  uint32_t grad_first;
+  uint32_t grad_count;
+  uint32_t edge_first;
+  uint32_t edge_count;
+  float rect[4];
+  float radii[8];
+  float rgba[4];
+  float stroke_width;
+  float blur_sigma;
+  float opacity;
+  float grad_pts[4];
+} DenialFlutterDirectShape;
+
+typedef struct {
+  uint32_t mode;  // 0=image, 1=glyph_mask, 2=glyph_color, 3=glyph_blur
+  uint32_t image_idx;
+  uint32_t nearest;
+  uint32_t strict;
+  uint32_t clip_first;
+  uint32_t clip_count;
+  uint32_t use_alpha_channel;
+  uint32_t gamma_correct;
+  float dst[4];
+  float src[4];
+  float rgba[4];
+  float blur_sigma;
+} DenialFlutterDirectTexQuad;
+
+typedef struct {
+  uint64_t image;       // VkImage
+  uint64_t image_view;  // VkImageView
+  uint32_t format;      // VkFormat
+  uint32_t layout;      // VkImageLayout
+  uint32_t width;
+  uint32_t height;
+  uint64_t content_id;  // Stable key for frost backdrop fingerprinting
+  DenialFlutterDirectImageRetain retain;
+  DenialFlutterDirectImageRelease release;
+  void* user_data;
+} DenialFlutterDirectImage;
+
+typedef struct {
+  uint32_t is_tex;  // 0=shapes, 1=tex_quads
+  uint32_t image_idx;
+  uint32_t nearest;
+  uint32_t first;
+  uint32_t count;
+} DenialFlutterDirectStep;
+
+typedef struct {
+  size_t struct_size;
+  size_t shape_count;
+  const DenialFlutterDirectShape* shapes;
+  size_t grad_stop_count;
+  const DenialFlutterDirectGradStop* grad_stops;
+  size_t clip_count;
+  const DenialFlutterDirectClip* clips;
+  size_t edge_count;
+  const float (*edges)[4];
+  size_t tex_quad_count;
+  const DenialFlutterDirectTexQuad* tex_quads;
+  size_t image_count;
+  const DenialFlutterDirectImage* images;
+  size_t step_count;
+  const DenialFlutterDirectStep* steps;
+} DenialFlutterDirectSlice;
+
 typedef struct {
   size_t struct_size;
   DenialFlutterSceneEntryKind kind;
@@ -2518,6 +2613,9 @@ typedef struct {
   /// One per path clip in `mutations`, in their order.
   size_t clip_path_count;
   const DenialFlutterClipPath* clip_paths;
+  /// Direct-drawn slice payload (`kDenialFlutterSceneEntryDirect`). Present
+  /// when `struct_size` covers it.
+  const DenialFlutterDirectSlice* direct;
 } DenialFlutterSceneEntry;
 
 typedef struct {
