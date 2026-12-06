@@ -1968,6 +1968,10 @@ void DenialApplyBakedClips(
     DisplayListBuilder& builder,
     const DlMatrix& matrix,
     const std::vector<EmbedderExternalViewEmbedder::DenialBakedClip>& clips) {
+  if (clips.empty()) {
+    builder.Transform(matrix);
+    return;
+  }
   using Kind = EmbedderExternalViewEmbedder::DenialBakedClip::Kind;
   for (const auto& clip : clips) {
     builder.SetTransform(matrix * clip.matrix);

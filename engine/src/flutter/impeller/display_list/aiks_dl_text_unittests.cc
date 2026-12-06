@@ -1174,5 +1174,66 @@ TEST_P(AiksTest, TextWithShadowAndPosition) {
   ASSERT_TRUE(OpenPlaygroundHere(builder.Build()));
 }
 
+TEST_P(AiksTest, FirstPassTransformResetPreservesNestedTranslationForText) {
+  // Mirrors DenialRenderSlice wrapping a placed slice's render_list (which
+  // calls SetTransform -> TransformReset + Scale) under an outer Translate
+  // shifting a non-zero-origin picture into the slice target.
+  DisplayListBuilder picture_builder(DlRect::MakeXYWH(200, 300, 160, 60),
+                                     /*prepare_rtree=*/true);
+  auto text_frame = MakeDefaultTextFrame("QuickTile", 16.0f);
+  DlPaint text_paint = DlPaint().setColor(DlColor::kWhite());
+  picture_builder.DrawText(DlTextImpeller::Make(text_frame), 210, 340,
+                           text_paint);
+  auto picture = picture_builder.Build();
+
+  const DlMatrix raster = DlMatrix::MakeScale({2.0f, 2.0f, 1.0f});
+  DisplayListBuilder inner_builder(DlRect::MakeXYWH(399, 599, 322, 122));
+  inner_builder.SetTransform(raster);
+  inner_builder.DrawDisplayList(picture);
+  auto render_list = inner_builder.Build();
+
+  DisplayListBuilder outer_builder(DlRect::MakeWH(384, 128));
+  outer_builder.Translate(-399, -599);
+  outer_builder.DrawDisplayList(render_list);
+  auto dl = outer_builder.Build();
+
+  AiksContext aiks_context(GetContext(), TypographerContextSkia::Make());
+  RenderTarget target =
+      aiks_context.GetContentContext()
+          .GetRenderTargetCache()
+          ->CreateOffscreen(*aiks_context.GetContext(), {384, 128}, 1);
+  ASSERT_TRUE(target.IsValid());
+
+  auto& content_context = aiks_context.GetContentContext();
+  const Rect cull_rect = Rect::MakeWH(384, 128);
+  FirstPassDispatcher collector(content_context, Matrix(), cull_rect);
+  dl->Dispatch(collector, cull_rect);
+
+  auto atlas = content_context.GetLazyGlyphAtlas()->CreateOrGetGlyphAtlas(
+      *aiks_context.GetContext(), content_context.GetTransientsDataBuffer(),
+      GlyphAtlas::Type::kAlphaBitmap);
+  ASSERT_TRUE(atlas && atlas->IsValid());
+  const auto& run = text_frame->GetRuns().front();
+  const Rational rounded_scale = TextFrame::RoundScaledFontSize(2.0f);
+  const FontGlyphAtlas* font_atlas =
+      atlas->GetFontGlyphAtlas({run.GetFont(), rounded_scale});
+  ASSERT_NE(font_atlas, nullptr);
+  const Matrix frame_transform =
+      Matrix::MakeTranslation({-399.0f, -599.0f, 0.0f}) *
+      Matrix::MakeScale({2.0f, 2.0f, 1.0f}) *
+      Matrix::MakeTranslation({210.0f, 340.0f, 0.0f});
+  GlyphProperties props;
+  props.tone_or_color = GlyphProperties::ComputeTone(Color::White());
+  for (const auto& glyph_pos : run.GetGlyphPositions()) {
+    SubpixelPosition subpixel = TextFrame::ComputeSubpixelPosition(
+        glyph_pos, run.GetFont().GetAxisAlignment(), frame_transform);
+    auto bounds = font_atlas->FindGlyphBounds(
+        SubpixelGlyph(glyph_pos.glyph, subpixel, props));
+    ASSERT_TRUE(bounds.has_value());
+    EXPECT_FALSE(bounds->is_placeholder);
+  }
+  content_context.GetLazyGlyphAtlas()->ResetTextFrames();
+}
+
 }  // namespace testing
 }  // namespace impeller
