@@ -200,6 +200,15 @@ class EmbedderExternalViewEmbedder final : public ExternalViewEmbedder {
     bool exact = false;
   };
 
+  // One retained picture inside a rigidly-moving slice group, positioned in
+  // the group's anchor-picture coordinate space.
+  struct DenialGroupItem {
+    sk_sp<DisplayList> picture;
+    DlMatrix relative_matrix;
+    DlScalar opacity = 1;
+    std::vector<DenialBakedClip> baked;
+  };
+
   // One retained engine-rendered slice of a Denial output view. `rects` are
   // the parts of `bounds` the slice paints, which composition blits instead
   // of the whole bounds when they cover markedly less.
@@ -212,12 +221,14 @@ class EmbedderExternalViewEmbedder final : public ExternalViewEmbedder {
     bool msaa = false;
     std::vector<DlIRect> rects;
     DenialSliceStorage storage;
-    // The sole picture the last build drew, its target-from-picture matrix
-    // and group opacity; null when the slice drew anything else.
-    sk_sp<DisplayList> picture;
+    // The retained picture group the last build drew, its target-from-anchor
+    // matrix, group opacity, and anchor-space bounds; empty when the slice
+    // drew anything else.
+    std::vector<DenialGroupItem> group_items;
     DlMatrix picture_matrix;
     DlScalar picture_opacity = 1;
-    std::vector<DenialBakedClip> picture_clips;
+    std::optional<DlRect> picture_clip;
+    DlRect group_bounds;
     std::optional<DenialPlacement> placement;
     // Packed 0x00RRGGBB stored in `storage` when `placement->solid` is true.
     std::optional<uint32_t> solid_rgb;
