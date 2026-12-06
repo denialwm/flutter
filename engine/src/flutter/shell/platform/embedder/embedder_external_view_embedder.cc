@@ -2855,10 +2855,13 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
           const auto near_int = [](DlScalar v) {
             return std::abs(v - std::round(v)) <= kEdgeSlack;
           };
+          const bool edges_ok =
+              open_materials > 0 ||
+              (near_int(dest->GetLeft()) && near_int(dest->GetTop()) &&
+               near_int(dest->GetRight()) && near_int(dest->GetBottom()));
           if (dest.has_value() && !dest->IsEmpty() &&
               dest->GetWidth() * dest->GetHeight() >= 128.0f * 128.0f &&
-              near_int(dest->GetLeft()) && near_int(dest->GetTop()) &&
-              near_int(dest->GetRight()) && near_int(dest->GetBottom())) {
+              edges_ok) {
             const uint32_t rgb = solid.solid_color.argb() & 0x00FFFFFFu;
             const DlIRect tile_rect = DlIRect::MakeWH(64, 64);
             DenialPlacement solid_placement;

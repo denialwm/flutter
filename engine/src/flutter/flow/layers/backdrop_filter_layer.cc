@@ -126,10 +126,11 @@ void BackdropFilterLayer::Paint(PaintContext& context) const {
     DlCanvas* canvas =
         context.view_embedder->CompositeEmbeddedView(denial_cut_);
     context.canvas = canvas;
-    // The material cut already carries ancestor ClipPaths (such as animated
-    // reveal shapes) to Stagecraft and the fallback saveLayer, so omitting
-    // them from the child slice lets static tiles stay cached across frames.
-    context.state_stack.set_delegate(canvas, /*skip_ancestor_clip_paths=*/true);
+    // The material cut already carries all ancestor clips (ClipRect, ClipRRect,
+    // ClipRSE, ClipPath) to Stagecraft and the fallback composition pass, so
+    // omitting them from the child slice avoids double-clipping and lets static
+    // tiles and solid shade tints stay cached across frames.
+    context.state_stack.set_delegate(canvas, /*skip_ancestor_clips=*/true);
     PaintChildren(context);
     canvas = context.view_embedder->CompositeEmbeddedView(denial_end_cut_);
     context.canvas = canvas;

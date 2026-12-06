@@ -432,6 +432,7 @@ class ClipRectEntry : public LayerStateStack::StateEntry {
   void update_mutators(MutatorsStack* mutators_stack) const override {
     mutators_stack->PushClipRect(clip_rect_);
   }
+  bool is_clip() const override { return true; }
 
  private:
   const DlRect clip_rect_;
@@ -451,6 +452,7 @@ class ClipRRectEntry : public LayerStateStack::StateEntry {
   void update_mutators(MutatorsStack* mutators_stack) const override {
     mutators_stack->PushClipRRect(clip_rrect_);
   }
+  bool is_clip() const override { return true; }
 
  private:
   const DlRoundRect clip_rrect_;
@@ -472,6 +474,7 @@ class ClipRSuperellipseEntry : public LayerStateStack::StateEntry {
   void update_mutators(MutatorsStack* mutators_stack) const override {
     mutators_stack->PushClipRSE(clip_rsuperellipse_);
   }
+  bool is_clip() const override { return true; }
 
  private:
   const DlRoundSuperellipse clip_rsuperellipse_;
@@ -492,7 +495,7 @@ class ClipPathEntry : public LayerStateStack::StateEntry {
   void update_mutators(MutatorsStack* mutators_stack) const override {
     mutators_stack->PushClipPath(clip_path_);
   }
-  bool is_clip_path() const override { return true; }
+  bool is_clip() const override { return true; }
 
  private:
   const DlPath clip_path_;
@@ -630,7 +633,7 @@ void LayerStateStack::clear_delegate() {
 }
 
 void LayerStateStack::set_delegate(DlCanvas* canvas,
-                                   bool skip_ancestor_clip_paths) {
+                                   bool skip_ancestor_clips) {
   if (delegate_) {
     if (canvas == delegate_->canvas()) {
       return;
@@ -639,7 +642,7 @@ void LayerStateStack::set_delegate(DlCanvas* canvas,
   }
   if (canvas) {
     delegate_ = std::make_shared<DlCanvasDelegate>(canvas);
-    reapply_all(skip_ancestor_clip_paths);
+    reapply_all(skip_ancestor_clips);
   }
 }
 
@@ -656,7 +659,7 @@ void LayerStateStack::set_preroll_delegate(const DlRect& cull_rect,
   reapply_all();
 }
 
-void LayerStateStack::reapply_all(bool skip_clip_paths) {
+void LayerStateStack::reapply_all(bool skip_ancestor_clips) {
   // We use a local RenderingAttributes instance so that it can track the
   // necessary state changes independently as they occur in the stack.
   // Reusing |outstanding_| would wreak havoc on the current state of
@@ -664,9 +667,9 @@ void LayerStateStack::reapply_all(bool skip_clip_paths) {
   // contents should match the current outstanding_ values;
   RenderingAttributes attributes = outstanding_;
   outstanding_ = {};
-  const bool skip = skip_clip_paths && !has_active_save_layer();
+  const bool skip = skip_ancestor_clips && !has_active_save_layer();
   for (auto& state : state_stack_) {
-    if (skip && state->is_clip_path()) {
+    if (skip && state->is_clip()) {
       continue;
     }
     state->reapply(this);

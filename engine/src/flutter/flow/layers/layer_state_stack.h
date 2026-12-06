@@ -117,11 +117,10 @@ class LayerStateStack {
   // Clears the old delegate and sets the canvas delegate to the indicated
   // DL canvas (if not nullptr). This ensures that only one delegate - either
   // a DlCanvas or a preroll accumulator - is present at any one time.
-  // When |skip_ancestor_clip_paths| is true and no saveLayer is active on the
-  // stack, ancestor ClipPath entries are omitted from the replayed canvas
-  // because the enclosing material cut already clips the slice during
-  // composition.
-  void set_delegate(DlCanvas* canvas, bool skip_ancestor_clip_paths = false);
+  // When |skip_ancestor_clips| is true and no saveLayer is active on the
+  // stack, ancestor clip entries are omitted from the replayed canvas because
+  // the enclosing material cut already clips the slice during composition.
+  void set_delegate(DlCanvas* canvas, bool skip_ancestor_clips = false);
 
   // Clears the old delegate and sets the state stack up to accumulate
   // clip and transform information for a Preroll phase. This ensures
@@ -321,7 +320,7 @@ class LayerStateStack {
  private:
   size_t stack_count() const { return state_stack_.size(); }
   void restore_to_count(size_t restore_count);
-  void reapply_all(bool skip_clip_paths = false);
+  void reapply_all(bool skip_ancestor_clips = false);
 
   void apply_last_entry() { state_stack_.back()->apply(this); }
 
@@ -402,7 +401,7 @@ class LayerStateStack {
     virtual void restore(LayerStateStack* stack) const {}
     virtual void update_mutators(MutatorsStack* mutators_stack) const {}
     virtual bool is_save_layer() const { return false; }
-    virtual bool is_clip_path() const { return false; }
+    virtual bool is_clip() const { return false; }
 
    protected:
     StateEntry() = default;
