@@ -290,6 +290,18 @@ class EmbedderExternalViewEmbedder final : public ExternalViewEmbedder {
   void SetExistingDamageCallback(
       ExistingDamageCallback existing_damage_callback);
 
+  // Per-op counters collected when DENIAL_DL_OP_AUDIT=1.
+  struct DenialDlOpStats {
+    uint64_t all_calls = 0;
+    uint64_t all_px = 0;
+    uint64_t ren_calls = 0;
+    uint64_t ren_px = 0;
+    uint64_t blocked_slices = 0;
+    uint64_t blocked_ren_slices = 0;
+    uint64_t blocked_ren_px = 0;
+    uint8_t tier = 3;  // 1 = core direct, 2 = +grad/stroke/tint, 3 = exotic
+  };
+
  private:
   friend class EmbedderExternalViewEmbedderTestPeer;
 
@@ -424,7 +436,36 @@ class EmbedderExternalViewEmbedder final : public ExternalViewEmbedder {
     fml::TimeDelta recompose_max;
   };
   const bool denial_layered_audit_enabled_;
+  const bool denial_dl_op_audit_enabled_;
   std::unordered_map<int64_t, DenialLayeredAudit> denial_layered_audits_;
+
+  // Cumulative DisplayList opcode & paint-attribute census across frames when
+  // DENIAL_DL_OP_AUDIT=1, logged every 3 seconds so a live UI tour measures
+  // what Stagecraft direct-draw needs and what each tier saves.
+  struct DenialDlOpCensus {
+    fml::TimePoint last_report;
+    bool initialized = false;
+    uint64_t frames = 0;
+    uint64_t slices = 0;
+    uint64_t rendered_slices = 0;
+    uint64_t total_slice_px = 0;
+    uint64_t total_ren_slice_px = 0;
+    uint64_t tier1_slices = 0;
+    uint64_t tier2_slices = 0;
+    uint64_t ren_tier1_slices = 0;
+    uint64_t ren_tier2_slices = 0;
+    uint64_t ren_tier1_px = 0;
+    uint64_t ren_tier2_px = 0;
+    fml::TimeDelta rendered_time;
+    std::unordered_map<std::string, DenialDlOpStats> ops;
+  };
+  DenialDlOpCensus denial_dl_op_census_;
+  void DenialAuditSliceOps(const sk_sp<DisplayList>& display_list,
+                           const DlIRect& bounds,
+                           const DlMatrix& surface_transform,
+                           bool rendered,
+                           fml::TimeDelta render_time);
+  void DenialMaybeLogDlOpCensus();
   // Returns the counters for the frame being submitted, logging and
   // restarting the interval first when a second has passed, or nullptr when
   // the audit is off.
