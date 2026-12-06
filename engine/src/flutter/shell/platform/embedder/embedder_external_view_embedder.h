@@ -106,6 +106,10 @@ class EmbedderExternalViewEmbedder final : public ExternalViewEmbedder {
   bool DenialLayeredComposition() const override;
   int64_t DenialRegisterCut(std::unique_ptr<EmbeddedViewParams> params,
                             DenialCutEntry entry) override;
+  int64_t DenialMaybeBreakSlice(const DlRect& device_bounds,
+                                bool can_split,
+                                size_t state_depth,
+                                int64_t* after_cut_slot) override;
   // Only texture-only frames are layered: once a view has drawn the same tree
   // for kDenialLayeredBuildStreak texture-only frames, one layered build
   // retains its entries, and the following texture-only frames recompose
@@ -188,6 +192,12 @@ class EmbedderExternalViewEmbedder final : public ExternalViewEmbedder {
     // The group opacity the blits draw at; the raster holds the picture
     // opaque.
     DlScalar opacity = 1;
+    // True when storage holds a small uniform opaque RGB tile stretched over
+    // a solid-color rectangle (never needs settling to a full-size raster).
+    bool solid = false;
+    // True when the placed raster is 1:1 scale and integer-pixel aligned with
+    // the destination, so it is already pixel-sharp without settling.
+    bool exact = false;
   };
 
   // One retained engine-rendered slice of a Denial output view. `rects` are
@@ -209,6 +219,10 @@ class EmbedderExternalViewEmbedder final : public ExternalViewEmbedder {
     DlScalar picture_opacity = 1;
     std::vector<DenialBakedClip> picture_clips;
     std::optional<DenialPlacement> placement;
+    // Packed 0x00RRGGBB stored in `storage` when `placement->solid` is true.
+    std::optional<uint32_t> solid_rgb;
+    // Consecutive stationary frames while placed at a non-exact transform.
+    uint8_t placed_still_frames = 0;
   };
 
   // A frozen glass material's frost, copied once into slice storage the
@@ -322,6 +336,13 @@ class EmbedderExternalViewEmbedder final : public ExternalViewEmbedder {
   DenialOutputMode denial_output_mode_ = DenialOutputMode::kDirect;
   const void* denial_frame_tree_ = nullptr;
   int64_t denial_next_cut_ = 0;
+  uint32_t denial_preroll_open_materials_ = 0;
+  bool denial_slice_has_large_backdrop_ = false;
+  bool denial_slice_split_ = false;
+  uint32_t denial_slice_splits_ = 0;
+  int64_t* denial_last_large_after_cut_ = nullptr;
+  size_t denial_last_large_depth_ = 0;
+  bool denial_last_large_full_frame_ = false;
   std::unordered_map<int64_t, DenialCutEntry> denial_cuts_;
   std::unordered_map<int64_t, DenialViewSlices> denial_slices_;
   std::shared_ptr<TextureRegistry> denial_texture_registry_;

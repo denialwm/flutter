@@ -459,6 +459,10 @@ struct DenialCutEntry {
     kMaterialEnd,
     // An external texture drawn without window treatment.
     kTexture,
+    // Splits engine-rendered layers into a new slice without emitting a cut
+    // to composition (keeps static full-screen backdrops cached separately
+    // from dynamic foreground layers).
+    kSliceBreak,
   };
   Kind kind = Kind::kTexture;
   // kWindowSurface and kMaterialBegin (window child mode).
@@ -531,6 +535,19 @@ class ExternalViewEmbedder {
   // that Paint passes to CompositeEmbeddedView to start the next slice.
   virtual int64_t DenialRegisterCut(std::unique_ptr<EmbeddedViewParams> params,
                                     DenialCutEntry entry) {
+    return -1;
+  }
+
+  // Optionally splits the current slice around a DisplayListLayer during
+  // Preroll so static full-screen backdrops stay cached across foreground
+  // repaints and large sliding layers can be placed independently. Returns
+  // a cut id to execute before this layer (or -1), and may write a cut id to
+  // a prior layer's `after_cut_slot` to close the previous slice cleanly
+  // before a deeper container pushes dynamic transforms.
+  virtual int64_t DenialMaybeBreakSlice(const DlRect& device_bounds,
+                                        bool can_split,
+                                        size_t state_depth,
+                                        int64_t* after_cut_slot) {
     return -1;
   }
 

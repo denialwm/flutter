@@ -234,6 +234,7 @@ class SaveLayerEntry : public LayerStateStack::StateEntry {
     stack->delegate_->restore();
     stack->outstanding_ = old_attributes_;
   }
+  bool is_save_layer() const override { return true; }
 
  protected:
   const DlRect bounds_;
@@ -491,6 +492,7 @@ class ClipPathEntry : public LayerStateStack::StateEntry {
   void update_mutators(MutatorsStack* mutators_stack) const override {
     mutators_stack->PushClipPath(clip_path_);
   }
+  bool is_clip_path() const override { return true; }
 
  private:
   const DlPath clip_path_;
@@ -627,7 +629,8 @@ void LayerStateStack::clear_delegate() {
   delegate_ = DummyDelegate::kInstance;
 }
 
-void LayerStateStack::set_delegate(DlCanvas* canvas) {
+void LayerStateStack::set_delegate(DlCanvas* canvas,
+                                   bool skip_ancestor_clip_paths) {
   if (delegate_) {
     if (canvas == delegate_->canvas()) {
       return;
@@ -636,7 +639,7 @@ void LayerStateStack::set_delegate(DlCanvas* canvas) {
   }
   if (canvas) {
     delegate_ = std::make_shared<DlCanvasDelegate>(canvas);
-    reapply_all();
+    reapply_all(skip_ancestor_clip_paths);
   }
 }
 
@@ -653,7 +656,7 @@ void LayerStateStack::set_preroll_delegate(const DlRect& cull_rect,
   reapply_all();
 }
 
-void LayerStateStack::reapply_all() {
+void LayerStateStack::reapply_all(bool skip_clip_paths) {
   // We use a local RenderingAttributes instance so that it can track the
   // necessary state changes independently as they occur in the stack.
   // Reusing |outstanding_| would wreak havoc on the current state of
@@ -661,7 +664,11 @@ void LayerStateStack::reapply_all() {
   // contents should match the current outstanding_ values;
   RenderingAttributes attributes = outstanding_;
   outstanding_ = {};
+  const bool skip = skip_clip_paths && !has_active_save_layer();
   for (auto& state : state_stack_) {
+    if (skip && state->is_clip_path()) {
+      continue;
+    }
     state->reapply(this);
   }
   FML_DCHECK(attributes == outstanding_);
@@ -827,6 +834,15 @@ void LayerStateStack::maybe_save_layer(
     // TBD: compose the 2 image filters together.
     save_layer(outstanding_.save_layer_bounds);
   }
+}
+
+bool LayerStateStack::has_active_save_layer() const {
+  for (const auto& entry : state_stack_) {
+    if (entry->is_save_layer()) {
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace flutter

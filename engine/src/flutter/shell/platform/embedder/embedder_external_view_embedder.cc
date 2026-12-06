@@ -149,6 +149,8 @@ const char* DenialComposerIneligibility(const EmbeddedViewParams& params,
       break;
     case DenialCutEntry::Kind::kTexture:
       break;
+    case DenialCutEntry::Kind::kSliceBreak:
+      return nullptr;
   }
   const MutatorsStack& mutators = params.mutatorsStack();
   for (auto it = mutators.Begin(); it != mutators.End(); ++it) {
@@ -191,6 +193,13 @@ DenialOutputMode EmbedderExternalViewEmbedder::DenialBeginOutputFrame(
   DenialCancelTicket();
   denial_composer_pinned_ = false;
   denial_composer_ineligible_ = nullptr;
+  denial_preroll_open_materials_ = 0;
+  denial_slice_has_large_backdrop_ = false;
+  denial_slice_split_ = false;
+  denial_slice_splits_ = 0;
+  denial_last_large_after_cut_ = nullptr;
+  denial_last_large_depth_ = 0;
+  denial_last_large_full_frame_ = false;
   if (denial_scene_composer_.has_value() &&
       flutter_view_id < kFlutterImplicitViewId) {
     denial_ticket_ = denial_scene_composer_->begin(
@@ -274,6 +283,20 @@ int64_t EmbedderExternalViewEmbedder::DenialRegisterCut(
     std::unique_ptr<EmbeddedViewParams> params,
     DenialCutEntry entry) {
   const int64_t cut_id = kDenialCutBase + denial_next_cut_++;
+  if (entry.kind == DenialCutEntry::Kind::kMaterialBegin) {
+    ++denial_preroll_open_materials_;
+  } else if (entry.kind == DenialCutEntry::Kind::kMaterialEnd &&
+             denial_preroll_open_materials_ > 0) {
+    --denial_preroll_open_materials_;
+  }
+  if (entry.kind != DenialCutEntry::Kind::kSliceBreak) {
+    denial_slice_has_large_backdrop_ = false;
+    denial_slice_split_ = false;
+    denial_slice_splits_ = 0;
+    denial_last_large_after_cut_ = nullptr;
+    denial_last_large_depth_ = 0;
+    denial_last_large_full_frame_ = false;
+  }
   if (denial_scene_composer_.has_value() &&
       denial_composer_ineligible_ == nullptr) {
     denial_composer_ineligible_ = DenialComposerIneligibility(*params, entry);
@@ -281,6 +304,122 @@ int64_t EmbedderExternalViewEmbedder::DenialRegisterCut(
   PrerollCompositeEmbeddedView(cut_id, std::move(params));
   denial_cuts_.emplace(cut_id, std::move(entry));
   return cut_id;
+}
+
+int64_t EmbedderExternalViewEmbedder::DenialMaybeBreakSlice(
+    const DlRect& device_bounds,
+    bool can_split,
+    size_t state_depth,
+    int64_t* after_cut_slot) {
+  if (!DenialLayeredComposition() || denial_preroll_open_materials_ > 0 ||
+      pending_frame_size_.width <= 0 || pending_frame_size_.height <= 0) {
+    return -1;
+  }
+  constexpr uint32_t kMaxSplitsPerSection = 4;
+  auto emit_break = [&]() -> int64_t {
+    ++denial_slice_splits_;
+    DenialCutEntry entry;
+    entry.kind = DenialCutEntry::Kind::kSliceBreak;
+    return DenialRegisterCut(
+        std::make_unique<EmbeddedViewParams>(DlMatrix(), DlSize(),
+                                             MutatorsStack()),
+        std::move(entry));
+  };
+  if (!can_split) {
+    if (denial_slice_has_large_backdrop_ && !denial_slice_split_ &&
+        denial_last_large_after_cut_ != nullptr &&
+        denial_slice_splits_ < kMaxSplitsPerSection) {
+      denial_slice_split_ = true;
+      *denial_last_large_after_cut_ = emit_break();
+      denial_last_large_after_cut_ = nullptr;
+      denial_last_large_depth_ = 0;
+      denial_last_large_full_frame_ = false;
+    }
+    return -1;
+  }
+  const DlRect frame = DlRect::Make(DlIRect::MakeSize(pending_frame_size_));
+  const uint64_t frame_area =
+      static_cast<uint64_t>(pending_frame_size_.width) *
+      static_cast<uint64_t>(pending_frame_size_.height);
+  const std::optional<DlRect> clipped = device_bounds.Intersection(frame);
+  if (!clipped.has_value() || clipped->IsEmpty()) {
+    return -1;
+  }
+  const uint64_t clipped_area =
+      static_cast<uint64_t>(std::ceil(clipped->GetWidth())) *
+      static_cast<uint64_t>(std::ceil(clipped->GetHeight()));
+  const uint64_t unclipped_area =
+      static_cast<uint64_t>(std::ceil(device_bounds.GetWidth())) *
+      static_cast<uint64_t>(std::ceil(device_bounds.GetHeight()));
+  // Treat any visible layer whose unclipped extent covers at least 40% of the
+  // frame (wallpaper, scrim, or sliding pager page) as a large layer.
+  const bool large = unclipped_area * 5 >= frame_area * 2;
+  const bool full_frame = clipped_area * 50 >= frame_area * 49;
+  if (large) {
+    if (denial_last_large_after_cut_ != nullptr && !denial_slice_split_) {
+      if (denial_last_large_full_frame_ && full_frame) {
+        // Keep consecutive full-frame static backdrop layers (background fill,
+        // wallpaper, backdrop scrim) merged in one slice to avoid extra
+        // full-screen textures and Stagecraft overdraw.
+        denial_last_large_after_cut_ = after_cut_slot;
+        denial_last_large_depth_ = state_depth;
+        denial_last_large_full_frame_ = true;
+        return -1;
+      }
+      if (denial_slice_splits_ < kMaxSplitsPerSection) {
+        // Consecutive large layers where at least one is sub-screen or
+        // translating (such as wallpaper followed by a sliding launcher page,
+        // or two adjacent pages in a PageView): give each its own slice so
+        // static backdrops stay cached and moving pages can be placed without
+        // re-rasterizing.
+        const int64_t cut_id = emit_break();
+        int64_t before_cut = -1;
+        if (denial_last_large_depth_ <= state_depth) {
+          *denial_last_large_after_cut_ = cut_id;
+        } else {
+          before_cut = cut_id;
+        }
+        denial_last_large_after_cut_ = after_cut_slot;
+        denial_last_large_depth_ = state_depth;
+        denial_last_large_full_frame_ = full_frame;
+        return before_cut;
+      }
+    }
+    if (denial_slice_split_ && denial_slice_splits_ < kMaxSplitsPerSection) {
+      // A large layer (such as a shade or PIN scrim) arrived after small
+      // layers: isolate it in its own slice so neither small foreground layers
+      // nor the static backdrop behind it force full-screen repaints.
+      denial_slice_has_large_backdrop_ = true;
+      denial_slice_split_ = false;
+      denial_last_large_after_cut_ = after_cut_slot;
+      denial_last_large_depth_ = state_depth;
+      denial_last_large_full_frame_ = full_frame;
+      return emit_break();
+    }
+    if (!denial_slice_split_) {
+      denial_slice_has_large_backdrop_ = true;
+      denial_last_large_after_cut_ = after_cut_slot;
+      denial_last_large_depth_ = state_depth;
+      denial_last_large_full_frame_ = full_frame;
+    }
+    return -1;
+  }
+  if (denial_slice_has_large_backdrop_ && !denial_slice_split_ &&
+      denial_slice_splits_ < kMaxSplitsPerSection) {
+    denial_slice_split_ = true;
+    const int64_t cut_id = emit_break();
+    int64_t* prev_after = denial_last_large_after_cut_;
+    const size_t prev_depth = denial_last_large_depth_;
+    denial_last_large_after_cut_ = nullptr;
+    denial_last_large_depth_ = 0;
+    denial_last_large_full_frame_ = false;
+    if (prev_after != nullptr && prev_depth <= state_depth) {
+      *prev_after = cut_id;
+      return -1;
+    }
+    return cut_id;
+  }
+  return -1;
 }
 
 EmbedderExternalViewEmbedder::DenialLayeredAudit*
@@ -435,6 +574,13 @@ void EmbedderExternalViewEmbedder::Reset() {
   composition_order_.clear();
   denial_cuts_.clear();
   denial_next_cut_ = 0;
+  denial_preroll_open_materials_ = 0;
+  denial_slice_has_large_backdrop_ = false;
+  denial_slice_split_ = false;
+  denial_slice_splits_ = 0;
+  denial_last_large_after_cut_ = nullptr;
+  denial_last_large_depth_ = 0;
+  denial_last_large_full_frame_ = false;
   denial_output_mode_ = DenialOutputMode::kDirect;
   denial_frame_tree_ = nullptr;
 }
@@ -1290,7 +1436,7 @@ bool DenialSamePicture(const sk_sp<DisplayList>& a,
 }
 
 // Slices of more top-level ops are not searched for a sole picture.
-constexpr uint32_t kDenialSoleOpLimit = 24;
+constexpr uint32_t kDenialSoleOpLimit = 64;
 
 // The one retained picture a slice draws, when that is all it draws: under
 // a scale-and-translate matrix, at a group opacity (`group_opacity`), which
@@ -1461,6 +1607,288 @@ class DenialSoleCapture final : public virtual DlOpReceiver,
   DlScalar alpha_ = 1;
   DlBlendMode blend_ = DlBlendMode::kSrcOver;
   bool color_filter_ = false;
+  bool image_filter_ = false;
+  bool invert_ = false;
+};
+
+// Captures a slice that draws a single solid-color filled rectangle (directly
+// or through one nested DisplayList) under a translation-and-scale transform
+// and pixel-aligned intersecting rect clips. Such slices (shade dim scrims,
+// PIN scrims) can be composed from a tiny 64x64 opaque RGB tile multiplied by
+// opacity instead of allocating and clearing a full-screen render target on
+// every alpha tick.
+class DenialSolidCapture final : public virtual DlOpReceiver,
+                                 private IgnoreAttributeDispatchHelper {
+ public:
+  void setDrawStyle(DlDrawStyle style) override { style_ = style; }
+  void setColor(DlColor color) override { color_ = color; }
+  void setBlendMode(DlBlendMode mode) override { blend_ = mode; }
+  void setColorSource(const DlColorSource* source) override {
+    color_source_ = source != nullptr;
+  }
+  void setColorFilter(const DlColorFilter* filter) override {
+    color_filter_ = filter != nullptr;
+  }
+  void setMaskFilter(const DlMaskFilter* filter) override {
+    mask_filter_ = filter != nullptr;
+  }
+  void setImageFilter(const DlImageFilter* filter) override {
+    image_filter_ = filter != nullptr;
+  }
+  void setInvertColors(bool invert) override { invert_ = invert; }
+
+  void save() override { stack_.push_back(state_); }
+  void saveLayer(const DlRect& bounds,
+                 const SaveLayerOptions options,
+                 const DlImageFilter* backdrop,
+                 std::optional<int64_t> backdrop_id) override {
+    stack_.push_back(state_);
+    if (backdrop || options.contains_backdrop_filter()) {
+      failed_ = true;
+      return;
+    }
+    if (options.renders_with_attributes()) {
+      if (blend_ != DlBlendMode::kSrcOver || color_filter_ || image_filter_ ||
+          invert_) {
+        failed_ = true;
+        return;
+      }
+      state_.opacity *= color_.getAlphaF();
+    }
+    if (options.bounds_from_caller()) {
+      clipRect(bounds, DlClipOp::kIntersect, false);
+    }
+  }
+  void restore() override {
+    if (!stack_.empty()) {
+      state_ = stack_.back();
+      stack_.pop_back();
+    }
+  }
+  void translate(DlScalar tx, DlScalar ty) override {
+    state_.matrix = state_.matrix * DlMatrix::MakeTranslation({tx, ty, 0});
+  }
+  void scale(DlScalar sx, DlScalar sy) override {
+    state_.matrix = state_.matrix * DlMatrix::MakeScale({sx, sy, 1});
+  }
+  void rotate(DlScalar degrees) override { failed_ = true; }
+  void skew(DlScalar sx, DlScalar sy) override { failed_ = true; }
+  // clang-format off
+  void transform2DAffine(DlScalar mxx, DlScalar mxy, DlScalar mxt,
+                         DlScalar myx, DlScalar myy, DlScalar myt) override {
+    state_.matrix = state_.matrix * DlMatrix::MakeRow(mxx, mxy, 0, mxt,
+                                                      myx, myy, 0, myt,
+                                                      0, 0, 1, 0,
+                                                      0, 0, 0, 1);
+  }
+  void transformFullPerspective(
+      DlScalar mxx, DlScalar mxy, DlScalar mxz, DlScalar mxt,
+      DlScalar myx, DlScalar myy, DlScalar myz, DlScalar myt,
+      DlScalar mzx, DlScalar mzy, DlScalar mzz, DlScalar mzt,
+      DlScalar mwx, DlScalar mwy, DlScalar mwz, DlScalar mwt) override {
+    state_.matrix = state_.matrix * DlMatrix::MakeRow(mxx, mxy, mxz, mxt,
+                                                      myx, myy, myz, myt,
+                                                      mzx, mzy, mzz, mzt,
+                                                      mwx, mwy, mwz, mwt);
+  }
+  // clang-format on
+  void transformReset() override { state_.matrix = DlMatrix(); }
+  void clipRect(const DlRect& rect, DlClipOp clip_op, bool is_aa) override {
+    if (clip_op != DlClipOp::kIntersect ||
+        !state_.matrix.IsTranslationScaleOnly()) {
+      failed_ = true;
+      return;
+    }
+    const DlRect mapped = rect.TransformAndClipBounds(state_.matrix);
+    if (is_aa) {
+      constexpr DlScalar kEdgeSlack = 1.0f / 64.0f;
+      const auto near_int = [](DlScalar v) {
+        return std::abs(v - std::round(v)) <= kEdgeSlack;
+      };
+      if (!near_int(mapped.GetLeft()) || !near_int(mapped.GetTop()) ||
+          !near_int(mapped.GetRight()) || !near_int(mapped.GetBottom())) {
+        failed_ = true;
+        return;
+      }
+    }
+    state_.clip = state_.clip.has_value()
+                      ? state_.clip->Intersection(mapped).value_or(DlRect())
+                      : mapped;
+  }
+  void clipOval(const DlRect&, DlClipOp, bool) override { failed_ = true; }
+  void clipRoundRect(const DlRoundRect&, DlClipOp, bool) override {
+    failed_ = true;
+  }
+  void clipRoundSuperellipse(const DlRoundSuperellipse&,
+                             DlClipOp,
+                             bool) override {
+    failed_ = true;
+  }
+  void clipPath(const DlPath&, DlClipOp, bool) override { failed_ = true; }
+
+  void drawColor(DlColor, DlBlendMode) override { failed_ = true; }
+  void drawPaint() override { failed_ = true; }
+  void drawLine(const DlPoint&, const DlPoint&) override { failed_ = true; }
+  void drawDashedLine(const DlPoint&,
+                      const DlPoint&,
+                      DlScalar,
+                      DlScalar) override {
+    failed_ = true;
+  }
+  void drawOval(const DlRect&) override { failed_ = true; }
+  void drawCircle(const DlPoint&, DlScalar) override { failed_ = true; }
+  void drawRoundRect(const DlRoundRect&) override { failed_ = true; }
+  void drawDiffRoundRect(const DlRoundRect&, const DlRoundRect&) override {
+    failed_ = true;
+  }
+  void drawRoundSuperellipse(const DlRoundSuperellipse&) override {
+    failed_ = true;
+  }
+  void drawPath(const DlPath&) override { failed_ = true; }
+  void drawArc(const DlRect&, DlScalar, DlScalar, bool) override {
+    failed_ = true;
+  }
+  void drawPoints(DlPointMode, uint32_t, const DlPoint[]) override {
+    failed_ = true;
+  }
+  void drawVertices(const std::shared_ptr<DlVertices>&, DlBlendMode) override {
+    failed_ = true;
+  }
+  void drawImage(const sk_sp<DlImage>,
+                 const DlPoint&,
+                 DlImageSampling,
+                 bool) override {
+    failed_ = true;
+  }
+  void drawImageRect(const sk_sp<DlImage>,
+                     const DlRect&,
+                     const DlRect&,
+                     DlImageSampling,
+                     bool,
+                     DlSrcRectConstraint) override {
+    failed_ = true;
+  }
+  void drawImageNine(const sk_sp<DlImage>,
+                     const DlIRect&,
+                     const DlRect&,
+                     DlFilterMode,
+                     bool) override {
+    failed_ = true;
+  }
+  void drawAtlas(const sk_sp<DlImage>,
+                 const DlRSTransform[],
+                 const DlRect[],
+                 const DlColor[],
+                 int,
+                 DlBlendMode,
+                 DlImageSampling,
+                 const DlRect*,
+                 bool) override {
+    failed_ = true;
+  }
+  void drawText(const std::shared_ptr<DlText>&, DlScalar, DlScalar) override {
+    failed_ = true;
+  }
+  void drawShadow(const DlPath&,
+                  const DlColor,
+                  const DlScalar,
+                  bool,
+                  DlScalar) override {
+    failed_ = true;
+  }
+
+  void drawDisplayList(const sk_sp<DisplayList> display_list,
+                       DlScalar opacity) override {
+    if (failed_ || found_ || depth_ > 0 || !display_list ||
+        display_list->op_count(false) > 16 ||
+        !state_.matrix.IsTranslationScaleOnly()) {
+      failed_ = true;
+      return;
+    }
+    const DlDrawStyle saved_style = style_;
+    const DlColor saved_color = color_;
+    const DlBlendMode saved_blend = blend_;
+    const bool saved_cs = color_source_;
+    const bool saved_cf = color_filter_;
+    const bool saved_mf = mask_filter_;
+    const bool saved_if = image_filter_;
+    const bool saved_inv = invert_;
+    stack_.push_back(state_);
+    state_.opacity *= opacity;
+    style_ = DlDrawStyle::kFill;
+    color_ = DlColor::kBlack();
+    blend_ = DlBlendMode::kSrcOver;
+    color_source_ = false;
+    color_filter_ = false;
+    mask_filter_ = false;
+    image_filter_ = false;
+    invert_ = false;
+    ++depth_;
+    display_list->Dispatch(*this);
+    --depth_;
+    state_ = stack_.back();
+    stack_.pop_back();
+    style_ = saved_style;
+    color_ = saved_color;
+    blend_ = saved_blend;
+    color_source_ = saved_cs;
+    color_filter_ = saved_cf;
+    mask_filter_ = saved_mf;
+    image_filter_ = saved_if;
+    invert_ = saved_inv;
+  }
+
+  void drawRect(const DlRect& rect) override {
+    if (failed_ || found_ || style_ != DlDrawStyle::kFill ||
+        blend_ != DlBlendMode::kSrcOver || color_source_ || color_filter_ ||
+        mask_filter_ || image_filter_ || invert_ ||
+        !state_.matrix.IsTranslationScaleOnly()) {
+      failed_ = true;
+      return;
+    }
+    DlRect mapped = rect.TransformAndClipBounds(state_.matrix);
+    if (state_.clip.has_value()) {
+      mapped = mapped.Intersection(*state_.clip).value_or(DlRect());
+    }
+    if (mapped.IsEmpty()) {
+      failed_ = true;
+      return;
+    }
+    const DlScalar alpha = color_.getAlphaF() * state_.opacity;
+    if (!(alpha > 0)) {
+      failed_ = true;
+      return;
+    }
+    solid_rect = mapped;
+    solid_color = color_.withAlpha(0xFF);
+    solid_opacity = alpha;
+    found_ = true;
+  }
+
+  bool ok() const { return !failed_ && found_; }
+
+  DlRect solid_rect;
+  DlColor solid_color = DlColor::kBlack();
+  DlScalar solid_opacity = 1;
+
+ private:
+  struct State {
+    DlMatrix matrix;
+    std::optional<DlRect> clip;
+    DlScalar opacity = 1;
+  };
+
+  State state_;
+  std::vector<State> stack_;
+  int depth_ = 0;
+  bool failed_ = false;
+  bool found_ = false;
+  DlDrawStyle style_ = DlDrawStyle::kFill;
+  DlColor color_ = DlColor::kBlack();
+  DlBlendMode blend_ = DlBlendMode::kSrcOver;
+  bool color_source_ = false;
+  bool color_filter_ = false;
+  bool mask_filter_ = false;
   bool image_filter_ = false;
   bool invert_ = false;
 };
@@ -2168,6 +2596,7 @@ void DenialComposeCut(DlCanvas& canvas,
       return;
     }
     case DenialCutEntry::Kind::kMaterialEnd:
+    case DenialCutEntry::Kind::kSliceBreak:
       break;
   }
   canvas.Restore();
@@ -2201,6 +2630,7 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
           ++cuts;
           break;
         case DenialCutEntry::Kind::kMaterialEnd:
+        case DenialCutEntry::Kind::kSliceBreak:
           break;
       }
     }
@@ -2275,7 +2705,8 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
       auto& view = pending_views_[view_id];
       if (view_id.platform_view_id.has_value()) {
         auto cut = denial_cuts_.find(view_id.platform_view_id.value());
-        if (cut != denial_cuts_.end() && view->GetEmbeddedViewParams()) {
+        if (cut != denial_cuts_.end() && view->GetEmbeddedViewParams() &&
+            cut->second.kind != DenialCutEntry::Kind::kSliceBreak) {
           if (cut->second.kind == DenialCutEntry::Kind::kMaterialBegin) {
             ++open_materials;
           } else if (cut->second.kind == DenialCutEntry::Kind::kMaterialEnd &&
@@ -2349,7 +2780,9 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
       const bool reuse =
           slot.storage.image && slot.display_list && slot.bounds == *bounds &&
           slot.transformation == pending_surface_transformation_ &&
-          slot.msaa == msaa && !slot.placement.has_value() &&
+          slot.msaa == msaa &&
+          (!slot.placement.has_value() || slot.placement->solid ||
+           slot.placement->exact) &&
           slot.display_list->Equals(display_list) &&
           (denial_ticket_ == 0 || slot.storage.composer_key.has_value());
       if (audit) {
@@ -2391,20 +2824,71 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
       }
       // Moved, or faded where it stands: either way the picture's raster
       // still serves.
-      const bool moved = picture && slot.picture &&
-                         DenialSamePicture(slot.picture, picture) &&
-                         DenialSameClips(slot.picture_clips, picture_clips) &&
+      const bool same_picture = picture && slot.picture &&
+                                DenialSamePicture(slot.picture, picture) &&
+                                DenialSameClips(slot.picture_clips, picture_clips);
+      const bool moved = same_picture &&
                          (!DenialSamePlace(slot.picture_matrix, picture_matrix,
                                            picture->GetBounds()) ||
                           picture_opacity != slot.picture_opacity);
       const bool was_placed = slot.placement.has_value();
+      uint8_t next_still_frames = 0;
       std::optional<DenialPlacement> placement;
       // What renders into storage, when anything does.
       DlIRect render_bounds = *bounds;
       DlMatrix render_transformation = pending_surface_transformation_;
       sk_sp<DisplayList> render_list = display_list;
       bool render = true;
-      if (moved) {
+      std::optional<uint32_t> next_solid_rgb;
+      if (display_list->op_count(false) <= kDenialSoleOpLimit &&
+          DenialSingleDraw(display_list)) {
+        DenialSolidCapture solid;
+        display_list->Dispatch(solid);
+        if (solid.ok()) {
+          const DlRect target_visible = DlRect::Make(
+              DenialTargetRect(*bounds, pending_surface_transformation_));
+          const std::optional<DlRect> dest =
+              solid.solid_rect
+                  .TransformAndClipBounds(pending_surface_transformation_)
+                  .Intersection(target_visible);
+          constexpr DlScalar kEdgeSlack = 1.0f / 64.0f;
+          const auto near_int = [](DlScalar v) {
+            return std::abs(v - std::round(v)) <= kEdgeSlack;
+          };
+          if (dest.has_value() && !dest->IsEmpty() &&
+              dest->GetWidth() * dest->GetHeight() >= 128.0f * 128.0f &&
+              near_int(dest->GetLeft()) && near_int(dest->GetTop()) &&
+              near_int(dest->GetRight()) && near_int(dest->GetBottom())) {
+            const uint32_t rgb = solid.solid_color.argb() & 0x00FFFFFFu;
+            const DlIRect tile_rect = DlIRect::MakeWH(64, 64);
+            DenialPlacement solid_placement;
+            solid_placement.raster = DlMatrix();
+            solid_placement.raster_rect = tile_rect;
+            solid_placement.opacity = solid.solid_opacity;
+            solid_placement.solid = true;
+            solid_placement.blits.push_back(
+                {.source = DlRect::MakeLTRB(16, 16, 48, 48),
+                 .destination = *dest});
+            placement = std::move(solid_placement);
+            next_solid_rgb = rgb;
+            if (slot.solid_rgb == rgb && slot.msaa == msaa &&
+                slot.storage.image && slot.storage.bottom_up == bottom_up &&
+                (denial_ticket_ == 0 || slot.storage.composer_key.has_value())) {
+              render = false;
+            } else {
+              render_bounds = tile_rect;
+              render_transformation = DlMatrix();
+              DisplayListBuilder tile_builder(DlRect::Make(tile_rect));
+              DlPaint tile_paint;
+              tile_paint.setColor(solid.solid_color);
+              tile_builder.DrawRect(DlRect::Make(tile_rect), tile_paint);
+              render_list = tile_builder.Build();
+            }
+          }
+        }
+      }
+      if (!placement.has_value() &&
+          (moved || (was_placed && !slot.placement->solid && same_picture))) {
         const DlScalar ax = picture_matrix.m[0];
         const DlScalar ay = picture_matrix.m[5];
         const DlScalar large = std::max(std::abs(ax), std::abs(ay));
@@ -2427,15 +2911,34 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
           return raster.m[0] * ax > 0 && raster.m[5] * ay > 0 &&
                  scale >= large * (1 - 1e-4f) && small * 2 >= scale;
         };
-        if (was_placed && serves(slot.placement->raster) && slot.msaa == msaa &&
+        const auto is_exact_1to1 = [&](const DlMatrix& raster) {
+          constexpr DlScalar kScaleEps = 1e-4f;
+          constexpr DlScalar kTransEps = 1.0f / 64.0f;
+          const DlScalar tx = picture_matrix.m[12];
+          const DlScalar ty = picture_matrix.m[13];
+          return std::abs(raster.m[0] - ax) <= kScaleEps &&
+                 std::abs(raster.m[5] - ay) <= kScaleEps &&
+                 std::abs(tx - std::round(tx)) <= kTransEps &&
+                 std::abs(ty - std::round(ty)) <= kTransEps;
+        };
+        const bool keep_placed =
+            was_placed && !slot.placement->solid &&
+            serves(slot.placement->raster) && slot.msaa == msaa &&
             slot.storage.image && slot.storage.bottom_up == bottom_up &&
-            (denial_ticket_ == 0 || slot.storage.composer_key.has_value())) {
-          placement =
-              DenialPlace(slot.placement->raster, slot.placement->raster_rect,
-                          picture_matrix, visible, slot.rects,
-                          pending_surface_transformation_);
-          render = false;
-        } else {
+            (denial_ticket_ == 0 || slot.storage.composer_key.has_value());
+        if (keep_placed) {
+          const bool exact = is_exact_1to1(slot.placement->raster);
+          if (moved || exact || slot.placed_still_frames < 2) {
+            placement =
+                DenialPlace(slot.placement->raster, slot.placement->raster_rect,
+                            picture_matrix, visible, slot.rects,
+                            pending_surface_transformation_);
+            placement->exact = exact;
+            next_still_frames =
+                moved ? 0 : static_cast<uint8_t>(slot.placed_still_frames + 1);
+            render = false;
+          }
+        } else if (moved) {
           // A growing picture renders ahead of its scale, so the next frames
           // keep the raster.
           const DlScalar before =
@@ -2473,6 +2976,7 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
             placement =
                 DenialPlace(raster, raster_rect, picture_matrix, visible,
                             slot.rects, pending_surface_transformation_);
+            placement->exact = is_exact_1to1(raster);
             render_bounds = raster_rect;
             render_transformation = DlMatrix();
             DisplayListBuilder raster_builder(DlRect::Make(raster_rect));
@@ -2482,7 +2986,7 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
           }
         }
       }
-      if (placement.has_value()) {
+      if (placement.has_value() && !placement->solid) {
         // The raster holds the picture opaque; its group opacity applies
         // when the blits draw.
         placement->opacity = picture_opacity;
@@ -2512,6 +3016,7 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
         slot.display_list.reset();
         slot.picture.reset();
         slot.placement.reset();
+        slot.solid_rgb.reset();
         bool prepared = false;
         if (denial_ticket_ != 0) {
           // A published version is never written again: a rewrite renders
@@ -2572,7 +3077,11 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
       slot.picture_opacity = picture_opacity;
       slot.picture_clips = std::move(picture_clips);
       slot.placement = placement;
-      placed_slices = placed_slices || placement.has_value();
+      slot.solid_rgb = next_solid_rgb;
+      slot.placed_still_frames = next_still_frames;
+      placed_slices = placed_slices ||
+                      (placement.has_value() && !placement->solid &&
+                       !placement->exact);
     }
     if (!context->ReleaseCommandBufferFlushes()) {
       FML_LOG(ERROR) << "Denial slice submission failed; the frame is not "
@@ -3025,8 +3534,9 @@ void DenialDescribeFilter(const DlImageFilter& filter,
     out.filter = kDenialFlutterMaterialBlur;
     out.sigma_x = blur->sigma_x();
     out.sigma_y = blur->sigma_y();
+    const float threshold = blur->backdrop_alpha_threshold();
     out.alpha_threshold =
-        std::clamp(blur->backdrop_alpha_threshold(), 0.0f, 1.0f);
+        threshold < 0.0f ? -1.0 : std::clamp(threshold, 0.0f, 1.0f);
     return;
   }
   if (const DlGlassImageFilter* glass = filter.asGlass()) {
@@ -3049,8 +3559,9 @@ void DenialDescribeFilter(const DlImageFilter& filter,
     out.rim_width = glass->rim_width();
     out.rim_falloff = glass->rim_falloff();
     out.opposite_light_strength = glass->opposite_light_strength();
+    const float threshold = glass->backdrop_alpha_threshold();
     out.alpha_threshold =
-        std::clamp(glass->backdrop_alpha_threshold(), 0.0f, 1.0f);
+        threshold < 0.0f ? -1.0 : std::clamp(threshold, 0.0f, 1.0f);
   }
 }
 
@@ -3077,6 +3588,10 @@ const char* DenialDescribeMaterial(const DenialCutEntry& cut,
   }
   out.blend_mode = static_cast<uint32_t>(cut.blend_mode);
   out.bounds = DenialFlutterRect(cut.bounds);
+  if (cut.backdrop_id.has_value()) {
+    out.has_backdrop_group = true;
+    out.backdrop_group = cut.backdrop_id.value();
+  }
   DenialDescribeToken(cut, out);
   DenialDescribeFilter(*cut.filter, out);
   return nullptr;
@@ -3463,6 +3978,8 @@ bool EmbedderExternalViewEmbedder::DenialStageScene(
       case DenialCutEntry::Kind::kTexture:
         out.kind = kDenialFlutterSceneEntryTexture;
         break;
+      case DenialCutEntry::Kind::kSliceBreak:
+        continue;
     }
     if (unsupported) {
       break;

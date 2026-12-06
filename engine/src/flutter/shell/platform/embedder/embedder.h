@@ -2439,6 +2439,10 @@ typedef struct {
   FlutterRect frozen_frost_rect;
   double frozen_overlay[4];
   double frozen_opacity;
+  /// BackdropGroup identifier when the material belongs to a shared backdrop
+  /// group (`BackdropFilter.grouped`). Present when `struct_size` covers it.
+  bool has_backdrop_group;
+  int64_t backdrop_group;
 } DenialFlutterMaterial;
 
 /// A path clip's fill rule.
