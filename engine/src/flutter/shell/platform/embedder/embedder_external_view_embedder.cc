@@ -1499,8 +1499,16 @@ class DenialSoleCapture final : public virtual DlOpReceiver,
   void scale(DlScalar sx, DlScalar sy) override {
     state_.matrix = state_.matrix * DlMatrix::MakeScale({sx, sy, 1});
   }
-  void rotate(DlScalar degrees) override { Fail(); }
-  void skew(DlScalar sx, DlScalar sy) override { Fail(); }
+  void rotate(DlScalar degrees) override {
+    if (!picture) {
+      Fail();
+    }
+  }
+  void skew(DlScalar sx, DlScalar sy) override {
+    if (!picture) {
+      Fail();
+    }
+  }
   // clang-format off
   void transform2DAffine(DlScalar mxx, DlScalar mxy, DlScalar mxt,
                          DlScalar myx, DlScalar myy, DlScalar myt) override {
@@ -1522,6 +1530,9 @@ class DenialSoleCapture final : public virtual DlOpReceiver,
   // clang-format on
   void transformReset() override { state_.matrix = DlMatrix(); }
   void clipRect(const DlRect& rect, DlClipOp clip_op, bool is_aa) override {
+    if (picture) {
+      return;
+    }
     if (!state_.matrix.IsTranslationScaleOnly()) {
       Fail();
       return;
@@ -1536,23 +1547,34 @@ class DenialSoleCapture final : public virtual DlOpReceiver,
                       : mapped;
   }
   void clipOval(const DlRect& bounds, DlClipOp clip_op, bool is_aa) override {
+    if (picture) {
+      return;
+    }
     Bake({.kind = BakedClip::Kind::kOval, .rect = bounds}, clip_op, is_aa);
   }
   void clipRoundRect(const DlRoundRect& rrect,
                      DlClipOp clip_op,
                      bool is_aa) override {
+    if (picture) {
+      return;
+    }
     Bake({.kind = BakedClip::Kind::kRoundRect, .round_rect = rrect}, clip_op,
          is_aa);
   }
   void clipRoundSuperellipse(const DlRoundSuperellipse& rse,
                              DlClipOp clip_op,
                              bool is_aa) override {
+    if (picture) {
+      return;
+    }
     Bake({.kind = BakedClip::Kind::kRoundSuperellipse,
           .round_superellipse = rse},
          clip_op, is_aa);
   }
   void clipPath(const DlPath& path, DlClipOp clip_op, bool is_aa) override {
-    Fail();
+    if (!picture) {
+      Fail();
+    }
   }
   void drawDisplayList(const sk_sp<DisplayList> display_list,
                        DlScalar opacity) override {
@@ -1671,8 +1693,16 @@ class DenialSolidCapture final : public virtual DlOpReceiver,
   void scale(DlScalar sx, DlScalar sy) override {
     state_.matrix = state_.matrix * DlMatrix::MakeScale({sx, sy, 1});
   }
-  void rotate(DlScalar degrees) override { failed_ = true; }
-  void skew(DlScalar sx, DlScalar sy) override { failed_ = true; }
+  void rotate(DlScalar degrees) override {
+    if (!found_) {
+      failed_ = true;
+    }
+  }
+  void skew(DlScalar sx, DlScalar sy) override {
+    if (!found_) {
+      failed_ = true;
+    }
+  }
   // clang-format off
   void transform2DAffine(DlScalar mxx, DlScalar mxy, DlScalar mxt,
                          DlScalar myx, DlScalar myy, DlScalar myt) override {
@@ -1694,6 +1724,12 @@ class DenialSolidCapture final : public virtual DlOpReceiver,
   // clang-format on
   void transformReset() override { state_.matrix = DlMatrix(); }
   void clipRect(const DlRect& rect, DlClipOp clip_op, bool is_aa) override {
+    // Clips pushed after the sole draw (for example while descending toward a
+    // following material cut) have no effect on the already-captured rect;
+    // any subsequent draw op still rejects the capture via `found_`.
+    if (found_) {
+      return;
+    }
     if (clip_op != DlClipOp::kIntersect ||
         !state_.matrix.IsTranslationScaleOnly()) {
       failed_ = true;
@@ -1715,16 +1751,28 @@ class DenialSolidCapture final : public virtual DlOpReceiver,
                       ? state_.clip->Intersection(mapped).value_or(DlRect())
                       : mapped;
   }
-  void clipOval(const DlRect&, DlClipOp, bool) override { failed_ = true; }
+  void clipOval(const DlRect&, DlClipOp, bool) override {
+    if (!found_) {
+      failed_ = true;
+    }
+  }
   void clipRoundRect(const DlRoundRect&, DlClipOp, bool) override {
-    failed_ = true;
+    if (!found_) {
+      failed_ = true;
+    }
   }
   void clipRoundSuperellipse(const DlRoundSuperellipse&,
                              DlClipOp,
                              bool) override {
-    failed_ = true;
+    if (!found_) {
+      failed_ = true;
+    }
   }
-  void clipPath(const DlPath&, DlClipOp, bool) override { failed_ = true; }
+  void clipPath(const DlPath&, DlClipOp, bool) override {
+    if (!found_) {
+      failed_ = true;
+    }
+  }
 
   void drawColor(DlColor, DlBlendMode) override { failed_ = true; }
   void drawPaint() override { failed_ = true; }
