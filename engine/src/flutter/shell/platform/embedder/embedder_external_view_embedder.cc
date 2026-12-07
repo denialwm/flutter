@@ -1431,6 +1431,7 @@ class DenialDirectSliceCapture final : public virtual DlOpReceiver {
       return;
     }
     state_stack_.push_back(state_);
+    state_.pushed_layer_group = false;
   }
 
   void saveLayer(const DlRect& bounds,
@@ -1445,6 +1446,7 @@ class DenialDirectSliceCapture final : public virtual DlOpReceiver {
       return;
     }
     state_stack_.push_back(state_);
+    state_.pushed_layer_group = false;
     float layer_alpha = 1.0f;
     if (options.renders_with_attributes()) {
       if (paint_.blend != DlBlendMode::kSrcOver || paint_.has_color_filter ||
@@ -1474,7 +1476,7 @@ class DenialDirectSliceCapture final : public virtual DlOpReceiver {
     if (failed_) {
       return;
     }
-    if (state_.pushed_layer_group) {
+    if (state_.pushed_layer_group && !layer_groups_.empty()) {
       LayerGroup finished = std::move(layer_groups_.back());
       layer_groups_.pop_back();
       if (finished.has_union && !layer_groups_.empty()) {
@@ -2084,7 +2086,9 @@ class DenialDirectSliceCapture final : public virtual DlOpReceiver {
     }
     const auto [clip_first, clip_count] = EmitClips();
     const size_t step_idx = out_.steps.size();
-    out_.steps.push_back({1u, 0u, 0u, 0u, 0u});
+    // Use sentinel is_tex=2 so PushTexQuad never merges a following
+    // drawImageRect into this placeholder before ResolveTexts populates it.
+    out_.steps.push_back({2u, 0u, 0u, 0u, 0u});
 
     PendingText pt;
     pt.frame = std::move(frame);
