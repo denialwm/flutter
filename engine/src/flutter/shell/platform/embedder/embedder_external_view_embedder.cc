@@ -1913,6 +1913,62 @@ class DenialDirectSliceCapture final : public virtual DlOpReceiver {
     PushShape(s);
   }
 
+  static bool EdgesFormAxisAlignedRect(
+      const std::vector<std::array<float, 4>>& edges,
+      uint32_t first,
+      uint32_t count,
+      const DlRect& bounds) {
+    if (count < 4 || bounds.IsEmpty()) {
+      return false;
+    }
+    const float l = bounds.GetLeft();
+    const float t = bounds.GetTop();
+    const float r = bounds.GetRight();
+    const float b = bounds.GetBottom();
+    const float w = r - l;
+    const float h = b - t;
+    if (w <= 0.0f || h <= 0.0f) {
+      return false;
+    }
+    float top_len = 0.0f;
+    float bot_len = 0.0f;
+    float left_len = 0.0f;
+    float right_len = 0.0f;
+    constexpr float kEps = 1e-2f;
+    for (uint32_t i = first; i < first + count; ++i) {
+      const auto& e = edges[i];
+      const float dx = std::abs(e[2] - e[0]);
+      const float dy = std::abs(e[3] - e[1]);
+      if (dy <= 1e-3f && dx > 0.0f) {
+        if (std::min(e[0], e[2]) < l - kEps || std::max(e[0], e[2]) > r + kEps) {
+          return false;
+        }
+        if (std::abs(e[1] - t) <= kEps) {
+          top_len += dx;
+        } else if (std::abs(e[1] - b) <= kEps) {
+          bot_len += dx;
+        } else {
+          return false;
+        }
+      } else if (dx <= 1e-3f && dy > 0.0f) {
+        if (std::min(e[1], e[3]) < t - kEps || std::max(e[1], e[3]) > b + kEps) {
+          return false;
+        }
+        if (std::abs(e[0] - l) <= kEps) {
+          left_len += dy;
+        } else if (std::abs(e[0] - r) <= kEps) {
+          right_len += dy;
+        } else {
+          return false;
+        }
+      } else {
+        return false;
+      }
+    }
+    return std::abs(top_len - w) <= 0.5f && std::abs(bot_len - w) <= 0.5f &&
+           std::abs(left_len - h) <= 0.5f && std::abs(right_len - h) <= 0.5f;
+  }
+
   void drawPath(const DlPath& path) override {
     if (failed_ || state_.clipped_out) {
       return;
@@ -1936,6 +1992,26 @@ class DenialDirectSliceCapture final : public virtual DlOpReceiver {
     const uint32_t edge_count =
         static_cast<uint32_t>(out_.edges.size()) - edge_first;
     if (edge_count == 0) {
+      return;
+    }
+    if (EdgesFormAxisAlignedRect(out_.edges, edge_first, edge_count, mapped)) {
+      out_.edges.resize(edge_first);
+      if (!RecordGroupRect(mapped)) {
+        return;
+      }
+      const auto [clip_first, clip_count] = EmitClips();
+      DenialFlutterDirectShape s = {};
+      s.kind = 0;
+      s.aa = paint_.aa ? 1u : 0u;
+      s.clip_first = clip_first;
+      s.clip_count = clip_count;
+      s.rect[0] = mapped.GetLeft();
+      s.rect[1] = mapped.GetTop();
+      s.rect[2] = mapped.GetRight();
+      s.rect[3] = mapped.GetBottom();
+      FillColor(s.rgba, paint_.color);
+      s.opacity = state_.opacity;
+      PushShape(s);
       return;
     }
     if (edge_count > 512) {
@@ -2339,6 +2415,20 @@ class DenialDirectSliceCapture final : public virtual DlOpReceiver {
         static_cast<uint32_t>(out_.edges.size()) - edge_first;
     if (edge_count == 0) {
       state_.clipped_out = true;
+      return;
+    }
+    if (EdgesFormAxisAlignedRect(out_.edges, edge_first, edge_count, mapped)) {
+      out_.edges.resize(edge_first);
+      if (mapped.Contains(slice_bounds_)) {
+        return;
+      }
+      DenialFlutterDirectClip c = {};
+      c.kind = 0;
+      c.rect[0] = mapped.GetLeft();
+      c.rect[1] = mapped.GetTop();
+      c.rect[2] = mapped.GetRight();
+      c.rect[3] = mapped.GetBottom();
+      state_.clips.push_back(c);
       return;
     }
     if (edge_count > 256) {
@@ -5407,6 +5497,115 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
       }
 #if defined(SHELL_ENABLE_VULKAN)
       if (can_direct) {
+        // Fast rigid-translation reuse: if the slice's retained picture group
+        // is identical and only translated in 2D without touching any outer
+        // clip edge, shift its captured shapes/quads/edges/clips in place
+        // instead of re-dispatching the DisplayList, re-tessellating paths,
+        // and re-looking up every glyph in the atlas.
+        if (same_picture && same_clip && slot.direct.has_value() &&
+            slot.transformation == pending_surface_transformation_ &&
+            slot.picture_opacity == picture_opacity &&
+            pending_surface_transformation_.IsTranslationScaleOnly()) {
+          bool pure_translate = true;
+          for (int k = 0; k < 16; ++k) {
+            if (k == 12 || k == 13) {
+              continue;
+            }
+            if (std::abs(slot.picture_matrix.m[k] - picture_matrix.m[k]) >
+                1e-5f) {
+              pure_translate = false;
+              break;
+            }
+          }
+          const float sx = pending_surface_transformation_.m[0];
+          const float sy = pending_surface_transformation_.m[5];
+          const float dx =
+              (picture_matrix.m[12] - slot.picture_matrix.m[12]) * sx;
+          const float dy =
+              (picture_matrix.m[13] - slot.picture_matrix.m[13]) * sy;
+          const bool clips_safe =
+              !picture_clip.has_value() ||
+              [&]() {
+                const DlRect clip_t = picture_clip->TransformAndClipBounds(
+                    pending_surface_transformation_);
+                return clip_t.Contains(DlRect::Make(slot.bounds)) &&
+                       clip_t.Contains(DlRect::Make(*bounds));
+              }();
+          const bool bounds_match =
+              std::abs((static_cast<float>(slot.bounds.GetLeft()) + dx) -
+                       static_cast<float>(bounds->GetLeft())) <= 1.5f &&
+              std::abs((static_cast<float>(slot.bounds.GetTop()) + dy) -
+                       static_cast<float>(bounds->GetTop())) <= 1.5f &&
+              std::abs((static_cast<float>(slot.bounds.GetRight()) + dx) -
+                       static_cast<float>(bounds->GetRight())) <= 1.5f &&
+              std::abs((static_cast<float>(slot.bounds.GetBottom()) + dy) -
+                       static_cast<float>(bounds->GetBottom())) <= 1.5f;
+          if (pure_translate && clips_safe && bounds_match) {
+            if (dx != 0.0f || dy != 0.0f) {
+              auto& d = *slot.direct;
+              for (auto& s : d.shapes) {
+                s.rect[0] += dx;
+                s.rect[1] += dy;
+                s.rect[2] += dx;
+                s.rect[3] += dy;
+                if (s.grad_count > 0) {
+                  s.grad_pts[0] += dx;
+                  s.grad_pts[1] += dy;
+                  s.grad_pts[2] += dx;
+                  s.grad_pts[3] += dy;
+                }
+              }
+              for (auto& q : d.tex_quads) {
+                q.dst[0] += dx;
+                q.dst[1] += dy;
+                q.dst[2] += dx;
+                q.dst[3] += dy;
+              }
+              for (auto& c : d.clips) {
+                c.rect[0] += dx;
+                c.rect[1] += dy;
+                c.rect[2] += dx;
+                c.rect[3] += dy;
+              }
+              for (auto& e : d.edges) {
+                e[0] += dx;
+                e[1] += dy;
+                e[2] += dx;
+                e[3] += dy;
+              }
+            }
+            if (audit) {
+              if (!slot.storage.image || !slot.display_list) {
+                --audit->rendered_new;
+              } else if (slot.bounds != *bounds) {
+                --audit->rendered_bounds;
+              } else {
+                --audit->rendered_content;
+              }
+              ++audit->slices_reused;
+            }
+            if (denial_direct_audit_enabled_) {
+              ++denial_direct_audit_.total_slices;
+              ++denial_direct_audit_.direct_slices;
+              ++denial_direct_audit_.direct_reused;
+              denial_direct_audit_.direct_shapes += slot.direct->shapes.size();
+              denial_direct_audit_.direct_tex_quads +=
+                  slot.direct->tex_quads.size();
+            }
+            slot.display_list = display_list;
+            slot.bounds = *bounds;
+            slot.group_items = std::move(group_items);
+            slot.picture_matrix = picture_matrix;
+            slot.picture_opacity = picture_opacity;
+            slot.picture_clip = picture_clip;
+            if (denial_dl_op_audit_enabled_) {
+              DenialAuditSliceOps(display_list, *bounds,
+                                  pending_surface_transformation_,
+                                  /*rendered=*/false, fml::TimeDelta::Zero());
+            }
+            continue;
+          }
+        }
         DenialDirectSlice captured;
         bool atlas_touched = false;
         const char* fail_reason = nullptr;
@@ -5431,8 +5630,10 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
             representation_damage.push_back(*bounds);
           }
           slot.storage = {};
-          slot.group_items.clear();
-          slot.picture_clip.reset();
+          slot.group_items = std::move(group_items);
+          slot.picture_matrix = picture_matrix;
+          slot.picture_opacity = picture_opacity;
+          slot.picture_clip = picture_clip;
           slot.placement.reset();
           slot.solid_rgb.reset();
           slot.placed_still_frames = 0;
