@@ -852,4 +852,22 @@ void main() {
     // No pointer events should have been returned.
     expect(result.length, 6);
   });
+
+  test('never extrapolates backwards when sampleTime steps earlier than last sample', () {
+    final resampler = PointerEventResampler();
+    resampler
+      ..addEvent(createSimulatedPointerAddedEvent(1000, 0.0, 0.0))
+      ..addEvent(createSimulatedPointerDownEvent(1000, 0.0, 0.0))
+      ..addEvent(createSimulatedPointerMoveEvent(2000, 10.0, 0.0, 10.0, 0.0))
+      ..addEvent(createSimulatedPointerMoveEvent(3000, 20.0, 0.0, 10.0, 0.0));
+
+    final result = <PointerEvent>[];
+    resampler.sample(const Duration(microseconds: 2500), Duration.zero, result.add);
+    expect(result.last.position.dx, 15.0);
+
+    // Stepping sampleTime earlier than _last (2000 us) must clamp at _last,
+    // never extrapolate backwards with a negative scalar.
+    resampler.sample(const Duration(microseconds: 1500), Duration.zero, result.add);
+    expect(result.last.position.dx, greaterThanOrEqualTo(10.0));
+  });
 }

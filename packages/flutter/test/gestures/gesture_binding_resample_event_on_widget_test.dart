@@ -119,4 +119,78 @@ void main() {
     // Expected to stop resampling, but the timer keeps active if _timer?.cancel() not be called.
     GestureBinding.instance.resamplingEnabled = false;
   });
+
+  testWidgets('PointerEvent resampling adapts to 90 Hz display without 120 Hz timer beats', (
+    WidgetTester tester,
+  ) async {
+    Duration currentTestFrameTime() => Duration(
+      milliseconds: TestWidgetsFlutterBinding.instance.clock.now().millisecondsSinceEpoch,
+    );
+    tester.view.display.refreshRate = 90.0;
+    addTearDown(() {
+      tester.view.display.resetRefreshRate();
+      GestureBinding.instance.resamplingEnabled = false;
+    });
+
+    final Duration epoch = currentTestFrameTime();
+    final data = <ui.PointerData>[
+      ui.PointerData(viewId: tester.view.viewId, change: ui.PointerChange.add, timeStamp: epoch),
+      ui.PointerData(viewId: tester.view.viewId, change: ui.PointerChange.down, timeStamp: epoch),
+    ];
+    for (var i = 1; i <= 10; i++) {
+      data.add(
+        ui.PointerData(
+          viewId: tester.view.viewId,
+          change: ui.PointerChange.move,
+          physicalX: i * 10.0,
+          timeStamp: epoch + Duration(microseconds: i * 5680),
+        ),
+      );
+    }
+
+    final events = <PointerEvent>[];
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: Listener(
+          onPointerDown: (PointerDownEvent event) => events.add(event),
+          onPointerMove: (PointerMoveEvent event) => events.add(event),
+          onPointerUp: (PointerUpEvent event) => events.add(event),
+          child: const Text('test'),
+        ),
+      ),
+    );
+
+    GestureBinding.instance.resamplingEnabled = true;
+    const kSamplingOffset = Duration(microseconds: -6000);
+    const kFrame90Hz = Duration(microseconds: 11111);
+    GestureBinding.instance.samplingOffset = kSamplingOffset;
+    GestureBinding.instance.platformDispatcher.onPointerDataPacket!(ui.PointerDataPacket(data: data));
+
+    SchedulerBinding.instance.scheduleFrameCallback((_) {});
+    await tester.pump(kFrame90Hz);
+    expect(events.length, 1);
+    expect(events[0], isA<PointerDownEvent>());
+    final Duration firstTime = events[0].timeStamp;
+
+    // Schedule next 90 Hz frame and pump 11.111 ms: no premature 8.333 ms
+    // timer sample should have intervened, so exactly one move arrives with
+    // delta equal to one 90 Hz frame.
+    SchedulerBinding.instance.scheduleFrameCallback((_) {});
+    await tester.pump(kFrame90Hz);
+    expect(events.length, 2);
+    expect(events[1], isA<PointerMoveEvent>());
+    expect(events[1].timeStamp - firstTime, kFrame90Hz);
+
+    // Pump one more 90 Hz frame to confirm steady 11.111 ms cadence.
+    SchedulerBinding.instance.scheduleFrameCallback((_) {});
+    await tester.pump(kFrame90Hz);
+    expect(events.length, 3);
+    expect(events[2], isA<PointerMoveEvent>());
+    expect(events[2].timeStamp - events[1].timeStamp, kFrame90Hz);
+
+    // Stop resampling so the periodic fallback timer is canceled before test exit.
+    GestureBinding.instance.resamplingEnabled = false;
+    await tester.pump(kFrame90Hz);
+  });
 }

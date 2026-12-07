@@ -11,7 +11,7 @@ library;
 
 import 'dart:async';
 import 'dart:collection';
-import 'dart:ui' as ui show HitTestRequest, HitTestResponse, PointerDataPacket;
+import 'dart:ui' as ui show Display, HitTestRequest, HitTestResponse, PointerDataPacket;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
@@ -52,6 +52,8 @@ class SamplingClock {
   // Ignore context: This is replaced by debugSampling clock in the test binding.
 }
 
+typedef _SamplingIntervalProvider = Duration Function();
+
 // Class that handles resampling of touch events for multiple pointer
 // devices.
 //
@@ -60,7 +62,7 @@ class SamplingClock {
 // SchedulerBinding's `currentSystemFrameTimeStamp` is used to determine
 // sample time.
 class _Resampler {
-  _Resampler(this._handlePointerEvent, this._handleSampleTimeChanged, this._samplingInterval);
+  _Resampler(this._handlePointerEvent, this._handleSampleTimeChanged, this._samplingIntervalProvider);
 
   // Resamplers used to filter incoming pointer events.
   final Map<int, PointerEventResampler> _resamplers = <int, PointerEventResampler>{};
@@ -70,6 +72,10 @@ class _Resampler {
 
   // Last frame time for resampling.
   Duration _frameTime = Duration.zero;
+
+  // Whether `_frameTime` has been anchored to SchedulerBinding's monotonic
+  // frame clock (as opposed to the initial DateTime fallback).
+  bool _hasFrameTimeFromScheduler = false;
 
   // Time since `_frameTime` was updated.
   Stopwatch _frameTimeAge = Stopwatch(); // flutter_ignore: stopwatch (see analyze.dart)
@@ -87,8 +93,8 @@ class _Resampler {
   // Callback used to handle sample time changes.
   final _HandleSampleTimeChangedCallback _handleSampleTimeChanged;
 
-  // Interval used for sampling.
-  final Duration _samplingInterval;
+  // Resolves the current sampling interval from the active display refresh rate.
+  final _SamplingIntervalProvider _samplingIntervalProvider;
 
   // Timer used to schedule resampling.
   Timer? _timer;
@@ -127,29 +133,44 @@ class _Resampler {
       _frameTimeAge = clock.stopwatch()..start();
     }
 
+    final Duration samplingInterval = _samplingIntervalProvider();
+
     // Schedule periodic resampling if `_timer` is not already active.
     if (_timer?.isActive != true) {
-      _timer = Timer.periodic(_samplingInterval, (_) => _onSampleTimeChanged());
+      _timer = Timer.periodic(samplingInterval, (_) => _onSampleTimeChanged());
     }
 
     // Calculate the effective frame time by taking the number
     // of sampling intervals since last time `_frameTime` was
     // updated into account. This allows us to advance sample
-    // time without having to receive frame callbacks.
-    final int samplingIntervalUs = _samplingInterval.inMicroseconds;
-    final int elapsedIntervals = _frameTimeAge.elapsedMicroseconds ~/ samplingIntervalUs;
+    // time without having to receive frame callbacks. While a real
+    // frame is already scheduled, hold back the stopwatch step until
+    // 1.5 intervals so jitter cannot race BeginFrame and produce
+    // alternating short/long drag steps.
+    final int samplingIntervalUs = samplingInterval.inMicroseconds;
+    final int elapsedAgeUs = _frameTimeAge.elapsedMicroseconds;
+    final int elapsedIntervals =
+        scheduler.hasScheduledFrame &&
+            elapsedAgeUs < samplingIntervalUs + (samplingIntervalUs >> 1)
+        ? 0
+        : elapsedAgeUs ~/ samplingIntervalUs;
     final int elapsedUs = elapsedIntervals * samplingIntervalUs;
     final Duration frameTime = _frameTime + Duration(microseconds: elapsedUs);
 
     // Determine sample time by adding the offset to the current
     // frame time. This is expected to be in the past and not
     // result in any dispatched events unless we're actively
-    // resampling events.
-    final Duration sampleTime = frameTime + samplingOffset;
+    // resampling events. Once anchored to the monotonic frame clock,
+    // keep sampleTime non-decreasing so a delayed frame's postFrameCallback
+    // or a samplingOffset adjustment can never step positions backwards.
+    Duration sampleTime = frameTime + samplingOffset;
+    if (_hasFrameTimeFromScheduler && sampleTime < _lastSampleTime) {
+      sampleTime = _lastSampleTime;
+    }
 
     // Determine next sample time by adding the sampling interval
     // to the current sample time.
-    final Duration nextSampleTime = sampleTime + _samplingInterval;
+    final Duration nextSampleTime = sampleTime + samplingInterval;
 
     // Iterate over active resamplers and sample pointer events for
     // current sample time.
@@ -162,8 +183,9 @@ class _Resampler {
       return !resampler.hasPendingEvents && !resampler.isDown;
     });
 
-    // Save last sample time for debugPrint of resampling margin.
-    _lastSampleTime = sampleTime;
+    // Save last sample time for debugPrint of resampling margin and
+    // monotonicity guard across active contacts.
+    _lastSampleTime = _resamplers.isEmpty ? Duration.zero : sampleTime;
 
     // Early out if another call to `sample` isn't needed.
     if (_resamplers.isEmpty) {
@@ -182,11 +204,15 @@ class _Resampler {
         // We use `currentSystemFrameTimeStamp` here as it's critical that
         // sample time is in the same clock as the event time stamps, and
         // never adjusted or scaled like `currentFrameTimeStamp`.
+        if (!_hasFrameTimeFromScheduler) {
+          _hasFrameTimeFromScheduler = true;
+          _lastSampleTime = Duration.zero;
+        }
         _frameTime = scheduler.currentSystemFrameTimeStamp;
         _frameTimeAge.reset();
         // Reset timer to match phase of latest frame callback.
         _timer?.cancel();
-        _timer = Timer.periodic(_samplingInterval, (_) => _onSampleTimeChanged());
+        _timer = Timer.periodic(_samplingIntervalProvider(), (_) => _onSampleTimeChanged());
         // Trigger an immediate sample time change.
         _onSampleTimeChanged();
       }, debugLabel: 'Resampler.startTimer');
@@ -200,6 +226,8 @@ class _Resampler {
     }
     _resamplers.clear();
     _frameTime = Duration.zero;
+    _hasFrameTimeFromScheduler = false;
+    _lastSampleTime = Duration.zero;
     _timer?.cancel();
   }
 
@@ -587,12 +615,26 @@ mixin GestureBinding on BindingBase implements HitTestable, HitTestDispatcher, H
     return value;
   }
 
+  Duration _resolveSamplingInterval() {
+    double slowestHz = double.infinity;
+    for (final ui.Display display in platformDispatcher.displays) {
+      final double hz = display.refreshRate;
+      if (hz.isFinite && hz >= 30.0 && hz <= 480.0 && hz < slowestHz) {
+        slowestHz = hz;
+      }
+    }
+    if (slowestHz.isFinite) {
+      return Duration(microseconds: (1000000.0 / slowestHz).round());
+    }
+    return _samplingInterval;
+  }
+
   // Resampler used to filter incoming pointer events when resampling
   // is enabled.
   late final _Resampler _resampler = _Resampler(
     _handlePointerEventImmediately,
     _handleSampleTimeChanged,
-    _samplingInterval,
+    _resolveSamplingInterval,
   );
 
   /// Enable pointer event resampling for touch devices by setting
