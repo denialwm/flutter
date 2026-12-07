@@ -132,6 +132,7 @@ struct PendingTextDraw {
   float x = 0;
   float y = 0;
   std::array<float, 4> rgba = {1, 1, 1, 1};
+  GlyphProperties props;
   float blur_sigma = 0.0f;
   uint32_t clip_first = 0;
   uint32_t clip_count = 0;
@@ -188,16 +189,42 @@ std::pair<uint32_t, uint32_t> TessellatePathToEdges(
   return {first, static_cast<uint32_t>(edges.size()) - first};
 }
 
-DlColor MakeDlColor(float r, float g, float b, float a) {
-  return DlColor::RGBA(r, g, b, a);
+void WriteRect(float out[4], float l, float t, float r, float b) {
+  out[0] = l;
+  out[1] = t;
+  out[2] = r;
+  out[3] = b;
+}
+
+void WriteRect(float out[4], const DlRect& r) {
+  WriteRect(out, r.GetLeft(), r.GetTop(), r.GetRight(), r.GetBottom());
+}
+
+std::vector<uint8_t> ReadbackTexture(const std::shared_ptr<ContextVK>& context,
+                                     const std::shared_ptr<Texture>& texture,
+                                     size_t byte_len,
+                                     const std::string& label) {
+  auto staging =
+      context->GetResourceAllocator()->CreateBuffer(DeviceBufferDescriptor{
+          .storage_mode = StorageMode::kHostVisible, .size = byte_len});
+  auto cmd = context->CreateCommandBuffer();
+  auto blit = cmd->CreateBlitPass();
+  blit->AddCopy(texture, staging);
+  blit->EncodeCommands();
+  if (!context->GetCommandQueue()->Submit({cmd}).ok()) {
+    std::cerr << "Readback submit failed for " << label << "\n";
+    std::exit(1);
+  }
+  [[maybe_unused]] auto wait = context->GetDevice().waitIdle();
+  staging->Invalidate();
+  const uint8_t* raw = staging->OnGetContents();
+  return std::vector<uint8_t>(raw, raw + byte_len);
 }
 
 // Creates a procedural premultiplied RGBA8 test image (colorful checkerboard +
 // smooth diagonal gradient + corner markers) and uploads it to Impeller Vulkan.
-std::pair<sk_sp<DlImage>, WireTexture> MakeTestImage(
-    const std::shared_ptr<ContextVK>& ctx,
-    uint32_t w,
-    uint32_t h) {
+std::pair<sk_sp<DlImage>, WireTexture>
+MakeTestImage(const std::shared_ptr<ContextVK>& ctx, uint32_t w, uint32_t h) {
   WireTexture wt;
   wt.width = w;
   wt.height = h;
@@ -208,9 +235,11 @@ std::pair<sk_sp<DlImage>, WireTexture> MakeTestImage(
       const float fy = static_cast<float>(y) / static_cast<float>(h - 1);
       const bool chk = (((x / 16) + (y / 16)) & 1) == 0;
       const float r = chk ? (0.20f + 0.75f * fx) : (0.10f + 0.30f * fx);
-      const float g = chk ? (0.25f + 0.65f * fy) : (0.45f + 0.45f * (1.0f - fx));
+      const float g =
+          chk ? (0.25f + 0.65f * fy) : (0.45f + 0.45f * (1.0f - fx));
       const float b = chk ? (0.85f - 0.50f * fy) : (0.20f + 0.70f * fy);
-      const float a = (x < 8 || y < 8 || x >= w - 8 || y >= h - 8) ? 0.70f : 1.0f;
+      const float a =
+          (x < 8 || y < 8 || x >= w - 8 || y >= h - 8) ? 0.70f : 1.0f;
       const size_t idx = (static_cast<size_t>(y) * w + x) * 4u;
       wt.rgba8[idx + 0] = static_cast<uint8_t>(std::round(r * a * 255.0f));
       wt.rgba8[idx + 1] = static_cast<uint8_t>(std::round(g * a * 255.0f));
@@ -224,8 +253,8 @@ std::pair<sk_sp<DlImage>, WireTexture> MakeTestImage(
   desc.size = ISize(w, h);
   desc.usage = TextureUsage::kShaderRead;
   auto tex = ctx->GetResourceAllocator()->CreateTexture(desc);
-  auto buf = ctx->GetResourceAllocator()->CreateBufferWithCopy(
-      wt.rgba8.data(), wt.rgba8.size());
+  auto buf = ctx->GetResourceAllocator()->CreateBufferWithCopy(wt.rgba8.data(),
+                                                               wt.rgba8.size());
   auto cmd = ctx->CreateCommandBuffer();
   auto blit = cmd->CreateBlitPass();
   blit->AddCopy(DeviceBuffer::AsBufferView(buf), tex);
@@ -248,6 +277,19 @@ struct CaseBuilder {
     tc.name = std::move(name);
     tc.width = w;
     tc.height = h;
+  }
+
+  static DlPaint MakePaint(std::array<float, 4> rgba,
+                           bool aa = true,
+                           float stroke_width = 0.0f) {
+    DlPaint paint;
+    paint.setAntiAlias(aa);
+    paint.setColor(DlColor::RGBA(rgba[0], rgba[1], rgba[2], rgba[3]));
+    if (stroke_width > 0.0f) {
+      paint.setDrawStyle(DlDrawStyle::kStroke);
+      paint.setStrokeWidth(stroke_width);
+    }
+    return paint;
   }
 
   void PushShape(const WireShape& s) {
@@ -274,27 +316,23 @@ struct CaseBuilder {
     }
   }
 
-  static WireShape MakeShape(uint32_t kind,
-                             float l,
-                             float t,
-                             float r,
-                             float b,
-                             std::array<float, 4> rgba,
-                             bool aa,
-                             uint32_t clip_first,
-                             uint32_t clip_count,
-                             float opacity = 1.0f) {
+  WireShape MakeShape(uint32_t kind,
+                      float l,
+                      float t,
+                      float r,
+                      float b,
+                      std::array<float, 4> rgba,
+                      bool aa = true,
+                      float stroke_width = 0.0f) const {
     WireShape s = {};
     s.kind = kind;
     s.aa = aa ? 1u : 0u;
-    s.clip_first = clip_first;
-    s.clip_count = clip_count;
-    s.rect[0] = l;
-    s.rect[1] = t;
-    s.rect[2] = r;
-    s.rect[3] = b;
+    s.clip_first = active_clip_first_;
+    s.clip_count = active_clip_count_;
+    WriteRect(s.rect, l, t, r, b);
     std::memcpy(s.rgba, rgba.data(), sizeof(s.rgba));
-    s.opacity = opacity;
+    s.stroke_width = stroke_width;
+    s.opacity = active_opacity_;
     return s;
   }
 
@@ -308,17 +346,9 @@ struct CaseBuilder {
                float r,
                float b,
                std::array<float, 4> rgba,
-               bool aa = true,
-               uint32_t clip_first = 0,
-               uint32_t clip_count = 0,
-               float opacity = 1.0f) {
-    DlPaint paint;
-    paint.setAntiAlias(aa);
-    paint.setColor(MakeDlColor(rgba[0], rgba[1], rgba[2], rgba[3]));
-    dl.DrawRect(DlRect::MakeLTRB(l, t, r, b), paint);
-
-    PushShape(MakeShape(0, l, t, r, b, rgba, aa, clip_first, clip_count,
-                        opacity));
+               bool aa = true) {
+    dl.DrawRect(DlRect::MakeLTRB(l, t, r, b), MakePaint(rgba, aa));
+    PushShape(MakeShape(0, l, t, r, b, rgba, aa));
   }
 
   void AddRRect(float l,
@@ -328,17 +358,7 @@ struct CaseBuilder {
                 std::array<float, 8> radii,
                 std::array<float, 4> rgba,
                 float stroke_width = 0.0f,
-                bool aa = true,
-                uint32_t clip_first = 0,
-                uint32_t clip_count = 0,
-                float opacity = 1.0f) {
-    DlPaint paint;
-    paint.setAntiAlias(aa);
-    paint.setColor(MakeDlColor(rgba[0], rgba[1], rgba[2], rgba[3]));
-    if (stroke_width > 0.0f) {
-      paint.setDrawStyle(DlDrawStyle::kStroke);
-      paint.setStrokeWidth(stroke_width);
-    }
+                bool aa = true) {
     DlRoundingRadii dl_radii = {
         .top_left = DlSize(radii[0], radii[1]),
         .top_right = DlSize(radii[2], radii[3]),
@@ -347,12 +367,9 @@ struct CaseBuilder {
     };
     dl.DrawRoundRect(
         DlRoundRect::MakeRectRadii(DlRect::MakeLTRB(l, t, r, b), dl_radii),
-        paint);
-
-    WireShape s =
-        MakeShape(1, l, t, r, b, rgba, aa, clip_first, clip_count, opacity);
+        MakePaint(rgba, aa, stroke_width));
+    WireShape s = MakeShape(1, l, t, r, b, rgba, aa, stroke_width);
     std::memcpy(s.radii, radii.data(), sizeof(s.radii));
-    s.stroke_width = stroke_width;
     PushShape(s);
   }
 
@@ -363,12 +380,9 @@ struct CaseBuilder {
                        float rad,
                        std::array<float, 4> rgba,
                        float stroke_width = 0.0f,
-                       bool aa = true,
-                       uint32_t clip_first = 0,
-                       uint32_t clip_count = 0,
-                       float opacity = 1.0f) {
+                       bool aa = true) {
     AddRRect(l, t, r, b, {rad, rad, rad, rad, rad, rad, rad, rad}, rgba,
-             stroke_width, aa, clip_first, clip_count, opacity);
+             stroke_width, aa);
   }
 
   void AddCircle(float cx,
@@ -376,23 +390,11 @@ struct CaseBuilder {
                  float rad,
                  std::array<float, 4> rgba,
                  float stroke_width = 0.0f,
-                 bool aa = true,
-                 uint32_t clip_first = 0,
-                 uint32_t clip_count = 0,
-                 float opacity = 1.0f) {
-    DlPaint paint;
-    paint.setAntiAlias(aa);
-    paint.setColor(MakeDlColor(rgba[0], rgba[1], rgba[2], rgba[3]));
-    if (stroke_width > 0.0f) {
-      paint.setDrawStyle(DlDrawStyle::kStroke);
-      paint.setStrokeWidth(stroke_width);
-    }
-    dl.DrawCircle(DlPoint(cx, cy), rad, paint);
-
+                 bool aa = true) {
+    dl.DrawCircle(DlPoint(cx, cy), rad, MakePaint(rgba, aa, stroke_width));
     WireShape s = MakeShape(2, cx - rad, cy - rad, cx + rad, cy + rad, rgba, aa,
-                            clip_first, clip_count, opacity);
+                            stroke_width);
     std::fill(std::begin(s.radii), std::end(s.radii), rad);
-    s.stroke_width = stroke_width;
     PushShape(s);
   }
 
@@ -402,21 +404,10 @@ struct CaseBuilder {
                float b,
                std::array<float, 4> rgba,
                float stroke_width = 0.0f,
-               bool aa = true,
-               uint32_t clip_first = 0,
-               uint32_t clip_count = 0) {
-    DlPaint paint;
-    paint.setAntiAlias(aa);
-    paint.setColor(MakeDlColor(rgba[0], rgba[1], rgba[2], rgba[3]));
-    if (stroke_width > 0.0f) {
-      paint.setDrawStyle(DlDrawStyle::kStroke);
-      paint.setStrokeWidth(stroke_width);
-    }
-    dl.DrawOval(DlRect::MakeLTRB(l, t, r, b), paint);
-
-    WireShape s = MakeShape(3, l, t, r, b, rgba, aa, clip_first, clip_count);
-    s.stroke_width = stroke_width;
-    PushShape(s);
+               bool aa = true) {
+    dl.DrawOval(DlRect::MakeLTRB(l, t, r, b),
+                MakePaint(rgba, aa, stroke_width));
+    PushShape(MakeShape(3, l, t, r, b, rgba, aa, stroke_width));
   }
 
   void AddRRectLinearGrad(float l,
@@ -429,17 +420,15 @@ struct CaseBuilder {
                           const std::vector<std::array<float, 4>>& colors,
                           const std::vector<float>& stops,
                           DlTileMode tile_mode = DlTileMode::kClamp,
-                          float paint_alpha = 1.0f,
-                          uint32_t clip_first = 0,
-                          uint32_t clip_count = 0) {
+                          float paint_alpha = 1.0f) {
     std::vector<DlColor> dl_colors;
     dl_colors.reserve(colors.size());
     for (const auto& c : colors) {
-      dl_colors.push_back(MakeDlColor(c[0], c[1], c[2], c[3]));
+      dl_colors.push_back(DlColor::RGBA(c[0], c[1], c[2], c[3]));
     }
-    auto source = DlColorSource::MakeLinear(start, end, dl_colors.size(),
-                                            dl_colors.data(), stops.data(),
-                                            tile_mode);
+    auto source =
+        DlColorSource::MakeLinear(start, end, dl_colors.size(),
+                                  dl_colors.data(), stops.data(), tile_mode);
     DlPaint paint;
     paint.setAntiAlias(true);
     paint.setOpacity(paint_alpha);
@@ -455,16 +444,12 @@ struct CaseBuilder {
       tc.grad_stops.push_back(gs);
     }
 
-    WireShape s = MakeShape(1, l, t, r, b, {0.0f, 0.0f, 0.0f, paint_alpha},
-                            /*aa=*/true, clip_first, clip_count);
+    WireShape s = MakeShape(1, l, t, r, b, {0.0f, 0.0f, 0.0f, paint_alpha});
     s.tile_mode = static_cast<uint32_t>(tile_mode);
     s.grad_first = g_first;
     s.grad_count = static_cast<uint32_t>(colors.size());
     std::fill(std::begin(s.radii), std::end(s.radii), rad);
-    s.grad_pts[0] = start.x;
-    s.grad_pts[1] = start.y;
-    s.grad_pts[2] = end.x;
-    s.grad_pts[3] = end.y;
+    WriteRect(s.grad_pts, start.x, start.y, end.x, end.y);
     PushShape(s);
   }
 
@@ -474,39 +459,24 @@ struct CaseBuilder {
                     float b,
                     float rad,
                     float sigma,
-                    std::array<float, 4> rgba,
-                    uint32_t clip_first = 0,
-                    uint32_t clip_count = 0) {
-    DlPaint paint;
-    paint.setAntiAlias(true);
-    paint.setColor(MakeDlColor(rgba[0], rgba[1], rgba[2], rgba[3]));
+                    std::array<float, 4> rgba) {
+    DlPaint paint = MakePaint(rgba);
     paint.setMaskFilter(DlBlurMaskFilter::Make(DlBlurStyle::kNormal, sigma));
     dl.DrawRoundRect(
         DlRoundRect::MakeRectRadius(DlRect::MakeLTRB(l, t, r, b), rad), paint);
 
-    WireShape s =
-        MakeShape(4, l, t, r, b, rgba, /*aa=*/true, clip_first, clip_count);
+    WireShape s = MakeShape(4, l, t, r, b, rgba);
     std::fill(std::begin(s.radii), std::end(s.radii), rad);
     s.blur_sigma = sigma;
     PushShape(s);
   }
 
-  void AddPath(const DlPath& path,
-               std::array<float, 4> rgba,
-               bool aa = true,
-               uint32_t clip_first = 0,
-               uint32_t clip_count = 0,
-               float opacity = 1.0f) {
-    DlPaint paint;
-    paint.setAntiAlias(aa);
-    paint.setColor(MakeDlColor(rgba[0], rgba[1], rgba[2], rgba[3]));
-    dl.DrawPath(path, paint);
-
+  void AddPath(const DlPath& path, std::array<float, 4> rgba, bool aa = true) {
+    dl.DrawPath(path, MakePaint(rgba, aa));
     const auto [e_first, e_count] = TessellatePathToEdges(path, tc.edges);
     const DlRect bounds = path.GetBounds();
     WireShape s = MakeShape(5, bounds.GetLeft(), bounds.GetTop(),
-                            bounds.GetRight(), bounds.GetBottom(), rgba, aa,
-                            clip_first, clip_count, opacity);
+                            bounds.GetRight(), bounds.GetBottom(), rgba, aa);
     s.even_odd = path.GetFillType() == DlPathFillType::kOdd ? 1 : 0;
     s.edge_first = e_first;
     s.edge_count = e_count;
@@ -518,9 +488,7 @@ struct CaseBuilder {
                     DlRect src,
                     DlRect dst,
                     float opacity = 1.0f,
-                    bool nearest = false,
-                    uint32_t clip_first = 0,
-                    uint32_t clip_count = 0) {
+                    bool nearest = false) {
     DlPaint paint;
     paint.setAntiAlias(true);
     paint.setOpacity(opacity);
@@ -534,20 +502,14 @@ struct CaseBuilder {
     q.tex_idx = tex_idx;
     q.nearest = nearest ? 1 : 0;
     q.strict = 1;
-    q.clip_first = clip_first;
-    q.clip_count = clip_count;
-    q.dst[0] = dst.GetLeft();
-    q.dst[1] = dst.GetTop();
-    q.dst[2] = dst.GetRight();
-    q.dst[3] = dst.GetBottom();
-    q.src[0] = src.GetLeft();
-    q.src[1] = src.GetTop();
-    q.src[2] = src.GetRight();
-    q.src[3] = src.GetBottom();
+    q.clip_first = active_clip_first_;
+    q.clip_count = active_clip_count_;
+    WriteRect(q.dst, dst);
+    WriteRect(q.src, src);
     q.rgba[0] = 1.0f;
     q.rgba[1] = 1.0f;
     q.rgba[2] = 1.0f;
-    q.rgba[3] = opacity;
+    q.rgba[3] = opacity * active_opacity_;
     PushTexQuad(q);
   }
 
@@ -556,18 +518,13 @@ struct CaseBuilder {
                float x,
                float y,
                std::array<float, 4> rgba,
-               float blur_sigma = 0.0f,
-               uint32_t clip_first = 0,
-               uint32_t clip_count = 0,
-               float opacity_fold = 1.0f) {
+               float blur_sigma = 0.0f) {
     SkFont sk_font(typeface, font_size);
     sk_font.setSubpixel(true);
     auto blob = SkTextBlob::MakeFromString(text.c_str(), sk_font);
     auto frame = MakeTextFrameFromTextBlobSkia(blob);
 
-    DlPaint paint;
-    paint.setAntiAlias(true);
-    paint.setColor(MakeDlColor(rgba[0], rgba[1], rgba[2], rgba[3]));
+    DlPaint paint = MakePaint(rgba);
     if (blur_sigma > 0.0f) {
       paint.setMaskFilter(
           DlBlurMaskFilter::Make(DlBlurStyle::kNormal, blur_sigma));
@@ -579,53 +536,105 @@ struct CaseBuilder {
     const size_t step_idx = tc.steps.size();
     tc.steps.push_back({1, 0, blur_sigma > 0.0f ? 0u : 1u, 0, 0});
     auto folded = rgba;
-    folded[3] *= opacity_fold;
-    tc.pending_texts.push_back({std::move(frame), x, y, folded, blur_sigma,
-                                clip_first, clip_count, step_idx});
+    folded[3] *= active_opacity_;
+    tc.pending_texts.push_back({.frame = std::move(frame),
+                                .x = x,
+                                .y = y,
+                                .rgba = folded,
+                                .blur_sigma = blur_sigma,
+                                .clip_first = active_clip_first_,
+                                .clip_count = active_clip_count_,
+                                .step_placeholder = step_idx});
   }
 
-  uint32_t PushClip(uint32_t kind, float l, float t, float r, float b) {
-    const uint32_t idx = static_cast<uint32_t>(tc.clips.size());
-    WireClip c = {};
-    c.kind = kind;
-    c.rect[0] = l;
-    c.rect[1] = t;
-    c.rect[2] = r;
-    c.rect[3] = b;
-    tc.clips.push_back(c);
-    return idx;
+  void BeginClipRect(float l, float t, float r, float b) {
+    PushClipScope(0, l, t, r, b);
+    dl.Save();
+    dl.ClipRect(DlRect::MakeLTRB(l, t, r, b), DlClipOp::kIntersect, false);
   }
 
-  uint32_t PushClipRect(float l, float t, float r, float b) {
-    return PushClip(0, l, t, r, b);
-  }
-
-  uint32_t PushClipRRect(float l, float t, float r, float b, float rad) {
-    const uint32_t idx = PushClip(1, l, t, r, b);
+  void BeginClipRRect(float l, float t, float r, float b, float rad) {
+    const uint32_t idx = PushClipScope(1, l, t, r, b);
     std::fill(std::begin(tc.clips[idx].radii), std::end(tc.clips[idx].radii),
               rad);
-    return idx;
+    dl.Save();
+    dl.ClipRoundRect(
+        DlRoundRect::MakeRectRadius(DlRect::MakeLTRB(l, t, r, b), rad),
+        DlClipOp::kIntersect, true);
   }
 
-  uint32_t PushClipOval(float l, float t, float r, float b) {
-    return PushClip(2, l, t, r, b);
+  void BeginClipOval(float l, float t, float r, float b) {
+    PushClipScope(2, l, t, r, b);
+    dl.Save();
+    dl.ClipOval(DlRect::MakeLTRB(l, t, r, b), DlClipOp::kIntersect, true);
   }
 
-  uint32_t PushClipPath(const DlPath& path) {
+  void BeginClipPath(const DlPath& path) {
     const auto [e_first, e_count] = TessellatePathToEdges(path, tc.edges);
     const DlRect bounds = path.GetBounds();
-    const uint32_t idx = PushClip(3, bounds.GetLeft(), bounds.GetTop(),
-                                  bounds.GetRight(), bounds.GetBottom());
+    const uint32_t idx = PushClipScope(3, bounds.GetLeft(), bounds.GetTop(),
+                                       bounds.GetRight(), bounds.GetBottom());
     tc.clips[idx].even_odd = path.GetFillType() == DlPathFillType::kOdd ? 1 : 0;
     tc.clips[idx].edge_first = e_first;
     tc.clips[idx].edge_count = e_count;
-    return idx;
+    dl.Save();
+    dl.ClipPath(path, DlClipOp::kIntersect, false);
+  }
+
+  void EndClip() {
+    dl.Restore();
+    const ClipScope prev = clip_stack_.back();
+    clip_stack_.pop_back();
+    active_clip_first_ = prev.first;
+    active_clip_count_ = prev.count;
+  }
+
+  void BeginOpacityLayer(float l, float t, float r, float b, float opacity) {
+    DlPaint layer_paint;
+    layer_paint.setOpacity(opacity);
+    dl.SaveLayer(DlRect::MakeLTRB(l, t, r, b), &layer_paint);
+    opacity_stack_.push_back(active_opacity_);
+    active_opacity_ *= opacity;
+  }
+
+  void EndOpacityLayer() {
+    dl.Restore();
+    active_opacity_ = opacity_stack_.back();
+    opacity_stack_.pop_back();
   }
 
   TestCase Finish() {
     tc.dl = dl.Build();
     return std::move(tc);
   }
+
+ private:
+  struct ClipScope {
+    uint32_t first = 0;
+    uint32_t count = 0;
+  };
+
+  uint32_t PushClipScope(uint32_t kind, float l, float t, float r, float b) {
+    const uint32_t idx = static_cast<uint32_t>(tc.clips.size());
+    WireClip c = {};
+    c.kind = kind;
+    WriteRect(c.rect, l, t, r, b);
+    tc.clips.push_back(c);
+    clip_stack_.push_back({active_clip_first_, active_clip_count_});
+    if (active_clip_count_ == 0) {
+      active_clip_first_ = idx;
+      active_clip_count_ = 1;
+    } else {
+      active_clip_count_ += 1;
+    }
+    return idx;
+  }
+
+  std::vector<ClipScope> clip_stack_;
+  uint32_t active_clip_first_ = 0;
+  uint32_t active_clip_count_ = 0;
+  std::vector<float> opacity_stack_;
+  float active_opacity_ = 1.0f;
 };
 
 // Extracts Impeller's populated alpha GlyphAtlas texture and resolves all
@@ -637,13 +646,13 @@ void ResolvePendingTexts(TestCase& tc,
   if (tc.pending_texts.empty()) {
     return;
   }
-  // Use a dedicated LazyGlyphAtlas so we never disturb Impeller's renderer atlas.
+  // Use a dedicated LazyGlyphAtlas so we never disturb Impeller's renderer
+  // atlas.
   LazyGlyphAtlas local_atlas(TypographerContextSkia::Make());
-  for (const PendingTextDraw& pt : tc.pending_texts) {
+  for (PendingTextDraw& pt : tc.pending_texts) {
     const Color c(pt.rgba[0], pt.rgba[1], pt.rgba[2], pt.rgba[3]);
-    GlyphProperties props;
-    props.tone_or_color = GlyphProperties::ComputeTone(c);
-    local_atlas.AddTextFrame(pt.frame, Point(pt.x, pt.y), Matrix(), props);
+    pt.props.tone_or_color = GlyphProperties::ComputeTone(c);
+    local_atlas.AddTextFrame(pt.frame, Point(pt.x, pt.y), Matrix(), pt.props);
   }
   const std::shared_ptr<GlyphAtlas>& atlas = local_atlas.CreateOrGetGlyphAtlas(
       *context, renderer.GetTransientsDataBuffer(),
@@ -658,37 +667,24 @@ void ResolvePendingTexts(TestCase& tc,
   auto atlas_tex = atlas->GetTexture();
   const ISize asize = atlas_tex->GetSize();
   const PixelFormat fmt = atlas_tex->GetTextureDescriptor().format;
-  const size_t bpp = (fmt == PixelFormat::kA8UNormInt ||
-                      fmt == PixelFormat::kR8UNormInt)
-                         ? 1u
-                         : 4u;
-  const size_t raw_bytes = static_cast<size_t>(asize.width) * asize.height * bpp;
-  auto staging = context->GetResourceAllocator()->CreateBuffer(
-      DeviceBufferDescriptor{.storage_mode = StorageMode::kHostVisible,
-                             .size = raw_bytes});
-  auto cmd = context->CreateCommandBuffer();
-  auto blit = cmd->CreateBlitPass();
-  blit->AddCopy(atlas_tex, staging);
-  blit->EncodeCommands();
-  [[maybe_unused]] auto ok = context->GetCommandQueue()->Submit({cmd});
-  [[maybe_unused]] auto wait = context->GetDevice().waitIdle();
-  staging->Invalidate();
-  const uint8_t* raw = staging->OnGetContents();
+  const size_t bpp =
+      (fmt == PixelFormat::kA8UNormInt || fmt == PixelFormat::kR8UNormInt) ? 1u
+                                                                           : 4u;
+  const size_t raw_bytes =
+      static_cast<size_t>(asize.width) * asize.height * bpp;
+  std::vector<uint8_t> raw =
+      ReadbackTexture(context, atlas_tex, raw_bytes, tc.name);
 
   WireTexture wt;
   wt.width = asize.width;
   wt.height = asize.height;
-  wt.rgba8.resize(static_cast<size_t>(asize.width) * asize.height * 4u);
   if (bpp == 1u) {
-    for (size_t i = 0; i < static_cast<size_t>(asize.width) * asize.height; ++i) {
-      const uint8_t v = raw[i];
-      wt.rgba8[i * 4 + 0] = v;
-      wt.rgba8[i * 4 + 1] = v;
-      wt.rgba8[i * 4 + 2] = v;
-      wt.rgba8[i * 4 + 3] = v;
+    wt.rgba8.resize(raw.size() * 4u);
+    for (size_t i = 0; i < raw.size(); ++i) {
+      std::fill_n(&wt.rgba8[i * 4], 4, raw[i]);
     }
   } else {
-    std::memcpy(wt.rgba8.data(), raw, raw_bytes);
+    wt.rgba8 = std::move(raw);
   }
   const uint32_t atlas_tex_idx = static_cast<uint32_t>(tc.textures.size());
   tc.textures.push_back(std::move(wt));
@@ -698,9 +694,6 @@ void ResolvePendingTexts(TestCase& tc,
     const Matrix frame_transform = Matrix::MakeTranslation({pt.x, pt.y, 0});
     const Rational rounded_scale =
         TextFrame::RoundScaledFontSize(frame_transform.GetMaxBasisLengthXY());
-    const Color c(pt.rgba[0], pt.rgba[1], pt.rgba[2], pt.rgba[3]);
-    GlyphProperties props;
-    props.tone_or_color = GlyphProperties::ComputeTone(c);
     const Point screen_offset(pt.x, pt.y);
 
     for (const TextRun& run : pt.frame->GetRuns()) {
@@ -710,33 +703,23 @@ void ResolvePendingTexts(TestCase& tc,
       if (!font_atlas) {
         continue;
       }
-      Point subpixel_adj(0.5f, 0.5f);
-      switch (font.GetAxisAlignment()) {
-        case AxisAlignment::kNone:
-          break;
-        case AxisAlignment::kX:
-          subpixel_adj.x = 0.125f;
-          break;
-        case AxisAlignment::kY:
-          subpixel_adj.y = 0.125f;
-          break;
-        case AxisAlignment::kAll:
-          subpixel_adj.x = 0.125f;
-          subpixel_adj.y = 0.125f;
-          break;
-      }
+      const auto align = font.GetAxisAlignment();
+      const Point subpixel_adj(
+          (align == AxisAlignment::kX || align == AxisAlignment::kAll) ? 0.125f
+                                                                       : 0.5f,
+          (align == AxisAlignment::kY || align == AxisAlignment::kAll) ? 0.125f
+                                                                       : 0.5f);
       for (const TextRun::GlyphPosition& gp : run.GetGlyphPositions()) {
-        SubpixelPosition subpixel = TextFrame::ComputeSubpixelPosition(
-            gp, font.GetAxisAlignment(), frame_transform);
-        SubpixelGlyph sg(gp.glyph, subpixel, props);
+        SubpixelPosition subpixel =
+            TextFrame::ComputeSubpixelPosition(gp, align, frame_transform);
+        SubpixelGlyph sg(gp.glyph, subpixel, pt.props);
         auto maybe_fb = font_atlas->FindGlyphBounds(sg);
         if (!maybe_fb.has_value() || maybe_fb->is_placeholder) {
           continue;
         }
         const FrameBounds& fb = *maybe_fb;
         const Point unrounded = fb.glyph_bounds.GetLeftTop() + gp.position;
-        const Point origin =
-            (screen_offset + unrounded + subpixel_adj).Floor();
+        const Point origin = (screen_offset + unrounded + subpixel_adj).Floor();
         const Point p0 = origin.Round();
         const Point p1 = (origin + Point(fb.glyph_bounds.GetSize().width,
                                          fb.glyph_bounds.GetSize().height))
@@ -751,14 +734,8 @@ void ResolvePendingTexts(TestCase& tc,
         q.clip_count = pt.clip_count;
         q.use_alpha_channel = 0;  // read .r
         q.gamma_correct = pt.blur_sigma > 0.0f ? 0u : 1u;
-        q.dst[0] = p0.x;
-        q.dst[1] = p0.y;
-        q.dst[2] = p1.x;
-        q.dst[3] = p1.y;
-        q.src[0] = fb.atlas_bounds.GetLeft();
-        q.src[1] = fb.atlas_bounds.GetTop();
-        q.src[2] = fb.atlas_bounds.GetRight();
-        q.src[3] = fb.atlas_bounds.GetBottom();
+        WriteRect(q.dst, p0.x, p0.y, p1.x, p1.y);
+        WriteRect(q.src, fb.atlas_bounds);
         std::memcpy(q.rgba, pt.rgba.data(), sizeof(q.rgba));
         q.blur_sigma = pt.blur_sigma;
         tc.tex_quads.push_back(q);
@@ -771,8 +748,12 @@ void ResolvePendingTexts(TestCase& tc,
   }
 }
 
-DlPath MakeStarPath(float cx, float cy, float r_outer, float r_inner,
-                    int points, DlPathFillType fill_type) {
+DlPath MakeStarPath(float cx,
+                    float cy,
+                    float r_outer,
+                    float r_inner,
+                    int points,
+                    DlPathFillType fill_type) {
   DlPathBuilder pb;
   pb.SetFillType(fill_type);
   const float pi = 3.14159265358979323846f;
@@ -869,14 +850,14 @@ std::vector<TestCase> BuildAllCases(const std::shared_ptr<ContextVK>& ctx,
                           {0.20f, 0.85f, 0.55f, 1.0f},
                           {0.22f, 0.50f, 0.98f, 1.0f}},
                          {0.0f, 0.33f, 0.66f, 1.0f});
-    b.AddRRectLinearGrad(24, 150, 240, 480, 28, {132, 150}, {132, 480},
-                         {{1.0f, 0.40f, 0.80f, 0.95f},
-                          {0.20f, 0.90f, 1.0f, 0.15f}},
-                         {0.0f, 1.0f});
-    b.AddRRectLinearGrad(268, 150, 488, 480, 36, {268, 150}, {488, 480},
-                         {{0.15f, 0.20f, 0.95f, 1.0f},
-                          {0.95f, 0.50f, 0.15f, 1.0f}},
-                         {0.0f, 1.0f}, DlTileMode::kClamp, 0.8f);
+    b.AddRRectLinearGrad(
+        24, 150, 240, 480, 28, {132, 150}, {132, 480},
+        {{1.0f, 0.40f, 0.80f, 0.95f}, {0.20f, 0.90f, 1.0f, 0.15f}},
+        {0.0f, 1.0f});
+    b.AddRRectLinearGrad(
+        268, 150, 488, 480, 36, {268, 150}, {488, 480},
+        {{0.15f, 0.20f, 0.95f, 1.0f}, {0.95f, 0.50f, 0.15f, 1.0f}},
+        {0.0f, 1.0f}, DlTileMode::kClamp, 0.8f);
     cases.push_back(b.Finish());
   }
 
@@ -941,52 +922,30 @@ std::vector<TestCase> BuildAllCases(const std::shared_ptr<ContextVK>& ctx,
   {
     CaseBuilder b("09_clips_rect_rrect_oval_path");
     b.ClearBg(0.06f, 0.07f, 0.10f, 1.0f);
-    {
-      const uint32_t c = b.PushClipRect(28, 28, 220, 180);
-      b.dl.Save();
-      b.dl.ClipRect(DlRect::MakeLTRB(28, 28, 220, 180), DlClipOp::kIntersect,
-                    false);
-      b.AddCircle(124, 104, 120, {0.95f, 0.35f, 0.25f, 0.90f}, 0.0f, true, c,
-                  1);
-      b.dl.Restore();
-    }
-    {
-      const uint32_t c = b.PushClipRRect(272, 28, 484, 210, 36);
-      b.dl.Save();
-      b.dl.ClipRoundRect(
-          DlRoundRect::MakeRectRadius(DlRect::MakeLTRB(272, 28, 484, 210), 36),
-          DlClipOp::kIntersect, true);
-      b.AddRRectLinearGrad(250, 10, 500, 230, 0, {272, 28}, {484, 210},
-                           {{0.20f, 0.85f, 0.70f, 1.0f},
-                            {0.25f, 0.35f, 0.98f, 1.0f}},
-                           {0.0f, 1.0f}, DlTileMode::kClamp, 1.0f, c, 1);
-      b.dl.Restore();
-    }
-    {
-      const uint32_t c = b.PushClipOval(32, 250, 236, 470);
-      b.dl.Save();
-      b.dl.ClipOval(DlRect::MakeLTRB(32, 250, 236, 470), DlClipOp::kIntersect,
-                    true);
-      b.AddRect(20, 240, 250, 480, {0.96f, 0.72f, 0.22f, 0.90f}, true, c, 1);
-      b.AddRect(20, 340, 250, 390, {0.15f, 0.20f, 0.30f, 0.85f}, true, c, 1);
-      b.dl.Restore();
-    }
-    {
-      const DlPath star =
-          MakeStarPath(378, 360, 110, 48, 5, DlPathFillType::kNonZero);
-      const uint32_t c0 = b.PushClipPath(star);
-      b.PushClipRect(310, 280, 480, 460);
-      b.dl.Save();
-      b.dl.ClipPath(star, DlClipOp::kIntersect, false);
-      b.dl.ClipRect(DlRect::MakeLTRB(310, 280, 480, 460), DlClipOp::kIntersect,
-                    false);
-      b.AddRect(260, 240, 490, 480, {0.75f, 0.35f, 0.98f, 0.92f}, true, c0, 2);
-      b.dl.Restore();
-    }
+    b.BeginClipRect(28, 28, 220, 180);
+    b.AddCircle(124, 104, 120, {0.95f, 0.35f, 0.25f, 0.90f});
+    b.EndClip();
+    b.BeginClipRRect(272, 28, 484, 210, 36);
+    b.AddRRectLinearGrad(
+        250, 10, 500, 230, 0, {272, 28}, {484, 210},
+        {{0.20f, 0.85f, 0.70f, 1.0f}, {0.25f, 0.35f, 0.98f, 1.0f}},
+        {0.0f, 1.0f});
+    b.EndClip();
+    b.BeginClipOval(32, 250, 236, 470);
+    b.AddRect(20, 240, 250, 480, {0.96f, 0.72f, 0.22f, 0.90f});
+    b.AddRect(20, 340, 250, 390, {0.15f, 0.20f, 0.30f, 0.85f});
+    b.EndClip();
+    b.BeginClipPath(
+        MakeStarPath(378, 360, 110, 48, 5, DlPathFillType::kNonZero));
+    b.BeginClipRect(310, 280, 480, 460);
+    b.AddRect(260, 240, 490, 480, {0.75f, 0.35f, 0.98f, 0.92f});
+    b.EndClip();
+    b.EndClip();
     cases.push_back(b.Finish());
   }
 
-  // 10. drawImageRect: 1:1, upscale, downscale, sub-rect crop, alpha, clipRoundRect.
+  // 10. drawImageRect: 1:1, upscale, downscale, sub-rect crop, alpha,
+  // clipRoundRect.
   {
     CaseBuilder b("10_drawImageRect_scale_crop_clip");
     b.ClearBg(0.07f, 0.08f, 0.11f, 1.0f);
@@ -996,14 +955,10 @@ std::vector<TestCase> BuildAllCases(const std::shared_ptr<ContextVK>& ctx,
     b.AddImageRect(img, 0, DlRect::MakeWH(128, 128),
                    DlRect::MakeXYWH(24, 24, 128, 128), 1.0f, true);
     // Upscale with linear filter + clipRoundRect (app icon!).
-    const uint32_t c = b.PushClipRRect(184, 24, 488, 240, 36);
-    b.dl.Save();
-    b.dl.ClipRoundRect(
-        DlRoundRect::MakeRectRadius(DlRect::MakeLTRB(184, 24, 488, 240), 36),
-        DlClipOp::kIntersect, true);
+    b.BeginClipRRect(184, 24, 488, 240, 36);
     b.AddImageRect(img, 0, DlRect::MakeWH(128, 128),
-                   DlRect::MakeLTRB(184, 24, 488, 240), 0.90f, false, c, 1);
-    b.dl.Restore();
+                   DlRect::MakeLTRB(184, 24, 488, 240), 0.90f, false);
+    b.EndClip();
     // Sub-rect crop + downscale + translucent.
     b.AddImageRect(img, 0, DlRect::MakeLTRB(16, 16, 112, 112),
                    DlRect::MakeXYWH(24, 280, 200, 196), 0.65f, false);
@@ -1012,7 +967,8 @@ std::vector<TestCase> BuildAllCases(const std::shared_ptr<ContextVK>& ctx,
     cases.push_back(b.Finish());
   }
 
-  // 11. drawText: crisp NotoSans at 14px, 24px, 48px, white/dark/colored/alpha + clipRect.
+  // 11. drawText: crisp NotoSans at 14px, 24px, 48px, white/dark/colored/alpha
+  // + clipRect.
   {
     CaseBuilder b("11_drawText_crisp_colors_and_clip", typeface);
     b.ClearBg(0.06f, 0.07f, 0.10f, 1.0f);
@@ -1025,17 +981,15 @@ std::vector<TestCase> BuildAllCases(const std::shared_ptr<ContextVK>& ctx,
     b.AddText("Dark text on light card", 24.0f, 44.0f, 290.0f,
               {0.08f, 0.10f, 0.14f, 1.0f});
     // Clipped text.
-    const uint32_t c = b.PushClipRect(32, 370, 300, 470);
-    b.dl.Save();
-    b.dl.ClipRect(DlRect::MakeLTRB(32, 370, 300, 470), DlClipOp::kIntersect,
-                  false);
+    b.BeginClipRect(32, 370, 300, 470);
     b.AddText("Clipped scrolling label text overflow", 22.0f, 36.0f, 425.0f,
-              {0.98f, 0.65f, 0.25f, 0.90f}, 0.0f, c, 1);
-    b.dl.Restore();
+              {0.98f, 0.65f, 0.25f, 0.90f});
+    b.EndClip();
     cases.push_back(b.Finish());
   }
 
-  // 12. drawText[blur_mask]: shadowed app labels (exact Denial home_app_tile style!).
+  // 12. drawText[blur_mask]: shadowed app labels (exact Denial home_app_tile
+  // style!).
   {
     CaseBuilder b("12_drawText_blur_mask_shadows", typeface);
     b.ClearBg(0.28f, 0.44f, 0.68f, 1.0f);
@@ -1061,21 +1015,14 @@ std::vector<TestCase> BuildAllCases(const std::shared_ptr<ContextVK>& ctx,
   {
     CaseBuilder b("13_saveLayer_opacity_folded", typeface);
     b.ClearBg(0.08f, 0.10f, 0.14f, 1.0f);
-    const float op = 0.45f;
-    DlPaint layer_paint;
-    layer_paint.setOpacity(op);
-    b.dl.SaveLayer(DlRect::MakeLTRB(20, 20, 492, 492), &layer_paint);
-    b.AddUniformRRect(32, 32, 224, 180, 24, {0.95f, 0.35f, 0.30f, 1.0f}, 0.0f,
-                      true, 0, 0, op);
-    b.AddUniformRRect(264, 32, 480, 180, 24, {0.25f, 0.75f, 0.98f, 0.80f}, 0.0f,
-                      true, 0, 0, op);
-    b.AddCircle(128, 320, 72, {0.40f, 0.92f, 0.55f, 1.0f}, 0.0f, true, 0, 0,
-                op);
-    b.AddPath(MakeChevronPath(290, 260, 120), {0.98f, 0.80f, 0.25f, 1.0f}, true,
-              0, 0, op);
+    b.BeginOpacityLayer(20, 20, 492, 492, 0.45f);
+    b.AddUniformRRect(32, 32, 224, 180, 24, {0.95f, 0.35f, 0.30f, 1.0f});
+    b.AddUniformRRect(264, 32, 480, 180, 24, {0.25f, 0.75f, 0.98f, 0.80f});
+    b.AddCircle(128, 320, 72, {0.40f, 0.92f, 0.55f, 1.0f});
+    b.AddPath(MakeChevronPath(290, 260, 120), {0.98f, 0.80f, 0.25f, 1.0f});
     b.AddText("Faded Layer Text", 26.0f, 120.0f, 456.0f,
-              {1.0f, 1.0f, 1.0f, 1.0f}, 0.0f, 0, 0, op);
-    b.dl.Restore();
+              {1.0f, 1.0f, 1.0f, 1.0f});
+    b.EndOpacityLayer();
     cases.push_back(b.Finish());
   }
 
@@ -1097,30 +1044,25 @@ std::vector<TestCase> BuildAllCases(const std::shared_ptr<ContextVK>& ctx,
     b.AddUniformRRect(24, 140, 1056, 2360, 48, {1.0f, 1.0f, 1.0f, 0.16f}, 1.5f);
     // Search bar with shadow + linear gradient + border + label.
     b.AddRRectBlur(56, 184, 1024, 284, 32, 10.0f, {0.0f, 0.0f, 0.0f, 0.40f});
-    b.AddRRectLinearGrad(56, 180, 1024, 280, 32, {56, 230}, {1024, 230},
-                         {{0.16f, 0.19f, 0.26f, 0.95f},
-                          {0.20f, 0.24f, 0.34f, 0.95f}},
-                         {0.0f, 1.0f});
+    b.AddRRectLinearGrad(
+        56, 180, 1024, 280, 32, {56, 230}, {1024, 230},
+        {{0.16f, 0.19f, 0.26f, 0.95f}, {0.20f, 0.24f, 0.34f, 0.95f}},
+        {0.0f, 1.0f});
     b.AddUniformRRect(56, 180, 1024, 280, 32, {1.0f, 1.0f, 1.0f, 0.22f}, 1.0f);
-    b.AddText("Search apps...", 32.0f, 96.0f, 242.0f, {1.0f, 1.0f, 1.0f, 0.55f});
+    b.AddText("Search apps...", 32.0f, 96.0f, 242.0f,
+              {1.0f, 1.0f, 1.0f, 0.55f});
     // 5x7 = 35 app tiles with image icon, border, badge, and shadowed label!
     const char* labels[5] = {"Settings", "Browser", "Camera", "Files", "Music"};
     for (int row = 0; row < 7; ++row) {
       for (int col = 0; col < 5; ++col) {
         const float x = 58.0f + col * 198.0f;
         const float y = 320.0f + row * 280.0f;
-        const uint32_t ic = b.PushClipRRect(x, y, x + 168, y + 168, 36);
-        b.dl.Save();
-        b.dl.ClipRoundRect(
-            DlRoundRect::MakeRectRadius(DlRect::MakeLTRB(x, y, x + 168, y + 168),
-                                        36),
-            DlClipOp::kIntersect, true);
+        b.BeginClipRRect(x, y, x + 168, y + 168, 36);
         b.AddImageRect(img, 0, DlRect::MakeWH(128, 128),
-                       DlRect::MakeLTRB(x, y, x + 168, y + 168), 1.0f, false,
-                       ic, 1);
-        b.dl.Restore();
-        b.AddUniformRRect(x, y, x + 168, y + 168, 36,
-                          {1.0f, 1.0f, 1.0f, 0.20f}, 1.0f);
+                       DlRect::MakeLTRB(x, y, x + 168, y + 168));
+        b.EndClip();
+        b.AddUniformRRect(x, y, x + 168, y + 168, 36, {1.0f, 1.0f, 1.0f, 0.20f},
+                          1.0f);
         if ((row + col) % 3 == 0) {
           b.AddPath(MakeChevronPath(x + 116, y + 116, 36),
                     {1.0f, 1.0f, 1.0f, 0.85f});
@@ -1154,8 +1096,7 @@ void WriteVec(std::ofstream& out, const std::vector<T>& v) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  const std::string out_path =
-      argc > 1 ? argv[1] : "/tmp/denial_op_golden.bin";
+  const std::string out_path = argc > 1 ? argv[1] : "/tmp/denial_op_golden.bin";
 
   void* vk_lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
   if (!vk_lib) {
@@ -1168,86 +1109,6 @@ int main(int argc, char** argv) {
     std::cerr << "Failed to find vkGetInstanceProcAddr\n";
     return 1;
   }
-
-  auto vk_create_instance = reinterpret_cast<PFN_vkCreateInstance>(
-      proc_addr(VK_NULL_HANDLE, "vkCreateInstance"));
-  VkApplicationInfo app_info = {};
-  app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-  app_info.pApplicationName = "DenialGolden";
-  app_info.apiVersion = VK_API_VERSION_1_1;
-  const char* inst_exts[] = {"VK_KHR_surface", "VK_KHR_wayland_surface"};
-  VkInstanceCreateInfo inst_info = {};
-  inst_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-  inst_info.pApplicationInfo = &app_info;
-  inst_info.enabledExtensionCount = 2;
-  inst_info.ppEnabledExtensionNames = inst_exts;
-  VkInstance vk_instance = VK_NULL_HANDLE;
-  if (vk_create_instance(&inst_info, nullptr, &vk_instance) != VK_SUCCESS) {
-    std::cerr << "vkCreateInstance failed\n";
-    return 1;
-  }
-  auto vk_enum_phys = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
-      proc_addr(vk_instance, "vkEnumeratePhysicalDevices"));
-  auto vk_get_props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
-      proc_addr(vk_instance, "vkGetPhysicalDeviceProperties"));
-  auto vk_get_qfam = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
-      proc_addr(vk_instance, "vkGetPhysicalDeviceQueueFamilyProperties"));
-  auto vk_create_dev = reinterpret_cast<PFN_vkCreateDevice>(
-      proc_addr(vk_instance, "vkCreateDevice"));
-  auto vk_get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(
-      proc_addr(vk_instance, "vkGetDeviceQueue"));
-
-  uint32_t phys_count = 0;
-  vk_enum_phys(vk_instance, &phys_count, nullptr);
-  std::vector<VkPhysicalDevice> phys_list(phys_count);
-  vk_enum_phys(vk_instance, &phys_count, phys_list.data());
-  if (phys_list.empty()) {
-    std::cerr << "No Vulkan physical devices found\n";
-    return 1;
-  }
-  VkPhysicalDevice vk_phys = phys_list[0];
-  for (VkPhysicalDevice cand : phys_list) {
-    VkPhysicalDeviceProperties props = {};
-    vk_get_props(cand, &props);
-    if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
-      vk_phys = cand;
-      break;
-    }
-    if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
-      vk_phys = cand;
-    }
-  }
-  uint32_t qf_count = 0;
-  vk_get_qfam(vk_phys, &qf_count, nullptr);
-  std::vector<VkQueueFamilyProperties> qfs(qf_count);
-  vk_get_qfam(vk_phys, &qf_count, qfs.data());
-  uint32_t graphics_qf = 0;
-  for (uint32_t i = 0; i < qf_count; ++i) {
-    if (qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
-      graphics_qf = i;
-      break;
-    }
-  }
-  float prio = 1.0f;
-  VkDeviceQueueCreateInfo q_info = {};
-  q_info.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-  q_info.queueFamilyIndex = graphics_qf;
-  q_info.queueCount = 1;
-  q_info.pQueuePriorities = &prio;
-  const char* dev_exts[] = {"VK_KHR_swapchain"};
-  VkDeviceCreateInfo dev_info = {};
-  dev_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-  dev_info.queueCreateInfoCount = 1;
-  dev_info.pQueueCreateInfos = &q_info;
-  dev_info.enabledExtensionCount = 1;
-  dev_info.ppEnabledExtensionNames = dev_exts;
-  VkDevice vk_device = VK_NULL_HANDLE;
-  if (vk_create_dev(vk_phys, &dev_info, nullptr, &vk_device) != VK_SUCCESS) {
-    std::cerr << "vkCreateDevice failed\n";
-    return 1;
-  }
-  VkQueue vk_queue = VK_NULL_HANDLE;
-  vk_get_queue(vk_device, graphics_qf, 0, &vk_queue);
 
   ContextVK::Settings settings;
   settings.proc_address_callback = proc_addr;
@@ -1262,15 +1123,6 @@ int main(int argc, char** argv) {
   };
   settings.cache_directory = fml::paths::GetCachesDirectory();
   settings.enable_validation = false;
-  settings.embedder_data = ContextVK::EmbedderData{
-      .instance = vk_instance,
-      .physical_device = vk_phys,
-      .device = vk_device,
-      .queue_family_index = graphics_qf,
-      .queue = vk_queue,
-      .instance_extensions = {"VK_KHR_surface", "VK_KHR_wayland_surface"},
-      .device_extensions = {"VK_KHR_swapchain"},
-  };
 
   auto context = ContextVK::Create(std::move(settings));
   if (!context || !context->IsValid()) {
@@ -1349,10 +1201,10 @@ int main(int argc, char** argv) {
 
     auto render_once = [&]() -> std::pair<double, double> {
       const auto t0 = std::chrono::steady_clock::now();
-      const bool ok = RenderToTarget(renderer, target, tc.dl,
-                                     Rect::MakeSize(size),
-                                     /*reset_host_buffer=*/true,
-                                     /*is_onscreen=*/false);
+      const bool ok =
+          RenderToTarget(renderer, target, tc.dl, Rect::MakeSize(size),
+                         /*reset_host_buffer=*/true,
+                         /*is_onscreen=*/false);
       const auto t1 = std::chrono::steady_clock::now();
       if (!ok) {
         std::cerr << "RenderToTarget failed for " << tc.name << "\n";
@@ -1385,23 +1237,12 @@ int main(int argc, char** argv) {
 
     // Read back golden RGBA8 pixels.
     const size_t byte_len = static_cast<size_t>(tc.width) * tc.height * 4u;
-    auto staging = context->GetResourceAllocator()->CreateBuffer(
-        DeviceBufferDescriptor{.storage_mode = StorageMode::kHostVisible,
-                               .size = byte_len});
-    auto cmd = context->CreateCommandBuffer();
-    auto blit = cmd->CreateBlitPass();
-    blit->AddCopy(texture, staging);
-    blit->EncodeCommands();
-    if (!context->GetCommandQueue()->Submit({cmd}).ok()) {
-      std::cerr << "Readback submit failed for " << tc.name << "\n";
-      return 1;
-    }
-    [[maybe_unused]] auto wait_res = context->GetDevice().waitIdle();
-    staging->Invalidate();
-    const uint8_t* px = staging->OnGetContents();
+    const std::vector<uint8_t> px =
+        ReadbackTexture(context, texture, byte_len, tc.name);
 
     std::printf(
-        "  %-36s %4ux%-4u shapes=%3zu texq=%3zu  Impeller cpu=%6.1f us  sync=%6.1f us\n",
+        "  %-36s %4ux%-4u shapes=%3zu texq=%3zu  Impeller cpu=%6.1f us  "
+        "sync=%6.1f us\n",
         tc.name.c_str(), tc.width, tc.height, tc.shapes.size(),
         tc.tex_quads.size(), avg_cpu_us, avg_total_us);
 
@@ -1427,7 +1268,7 @@ int main(int argc, char** argv) {
     }
     WriteVec(out, tc.tex_quads);
     WriteVec(out, tc.steps);
-    out.write(reinterpret_cast<const char*>(px), byte_len);
+    out.write(reinterpret_cast<const char*>(px.data()), byte_len);
   }
 
   out.flush();

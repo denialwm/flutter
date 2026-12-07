@@ -632,8 +632,7 @@ void LayerStateStack::clear_delegate() {
   delegate_ = DummyDelegate::kInstance;
 }
 
-void LayerStateStack::set_delegate(DlCanvas* canvas,
-                                   bool skip_ancestor_clips) {
+void LayerStateStack::set_delegate(DlCanvas* canvas, bool skip_ancestor_clips) {
   if (delegate_) {
     if (canvas == delegate_->canvas()) {
       return;

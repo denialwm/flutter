@@ -141,12 +141,15 @@ void DisplayListLayer::Paint(PaintContext& context) const {
   FML_DCHECK(display_list_);
   FML_DCHECK(needs_painting(context));
 
-  if (denial_cut_ >= 0 && context.view_embedder) {
-    DlCanvas* canvas =
-        context.view_embedder->CompositeEmbeddedView(denial_cut_);
-    context.canvas = canvas;
-    context.state_stack.set_delegate(canvas);
-  }
+  auto switch_cut = [&](int64_t cut_id) {
+    if (cut_id >= 0 && context.view_embedder) {
+      DlCanvas* canvas = context.view_embedder->CompositeEmbeddedView(cut_id);
+      context.canvas = canvas;
+      context.state_stack.set_delegate(canvas);
+    }
+  };
+
+  switch_cut(denial_cut_);
 
   {
     auto mutator = context.state_stack.save();
@@ -184,12 +187,7 @@ void DisplayListLayer::Paint(PaintContext& context) const {
     }
   }
 
-  if (denial_after_cut_ >= 0 && context.view_embedder) {
-    DlCanvas* canvas =
-        context.view_embedder->CompositeEmbeddedView(denial_after_cut_);
-    context.canvas = canvas;
-    context.state_stack.set_delegate(canvas);
-  }
+  switch_cut(denial_after_cut_);
 }
 
 }  // namespace flutter

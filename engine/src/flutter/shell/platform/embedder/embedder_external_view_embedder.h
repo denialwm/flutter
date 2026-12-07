@@ -209,6 +209,20 @@ class EmbedderExternalViewEmbedder final : public ExternalViewEmbedder {
     std::vector<DenialBakedClip> baked;
   };
 
+  // The retained picture group a slice drew, its target-from-anchor matrix,
+  // group opacity, shared frame-space clip, and anchor-space bounds; empty
+  // `items` when the slice drew anything else.
+  struct DenialPictureGroup {
+    std::vector<DenialGroupItem> items;
+    DlMatrix matrix;
+    DlScalar opacity = 1;
+    std::optional<DlRect> clip;
+    DlRect bounds;
+
+    bool empty() const { return items.empty(); }
+    void Clear() { *this = DenialPictureGroup{}; }
+  };
+
   // A slice captured into Stagecraft direct-draw primitives (shapes, filled
   // paths, images, glyphs) that bypass Impeller offscreen slice rendering.
   struct DenialDirectSlice {
@@ -241,14 +255,9 @@ class EmbedderExternalViewEmbedder final : public ExternalViewEmbedder {
     // Present when this slice is rendered directly by Stagecraft (no offscreen
     // `storage` allocated or rasterized).
     std::optional<DenialDirectSlice> direct;
-    // The retained picture group the last build drew, its target-from-anchor
-    // matrix, group opacity, and anchor-space bounds; empty when the slice
+    // The retained picture group the last build drew; empty when the slice
     // drew anything else.
-    std::vector<DenialGroupItem> group_items;
-    DlMatrix picture_matrix;
-    DlScalar picture_opacity = 1;
-    std::optional<DlRect> picture_clip;
-    DlRect group_bounds;
+    DenialPictureGroup group;
     std::optional<DenialPlacement> placement;
     // Packed 0x00RRGGBB stored in `storage` when `placement->solid` is true.
     std::optional<uint32_t> solid_rgb;
@@ -369,7 +378,6 @@ class EmbedderExternalViewEmbedder final : public ExternalViewEmbedder {
   int64_t denial_next_cut_ = 0;
   uint32_t denial_preroll_open_materials_ = 0;
   struct DenialSliceSplitState {
-    bool has_large_backdrop = false;
     bool split = false;
     uint32_t splits = 0;
     int64_t* last_large_after_cut = nullptr;
@@ -385,7 +393,6 @@ class EmbedderExternalViewEmbedder final : public ExternalViewEmbedder {
     void ClearLastLarge() { SetLastLarge(nullptr, 0, false); }
 
     void Reset() {
-      has_large_backdrop = false;
       split = false;
       splits = 0;
       ClearLastLarge();
@@ -477,6 +484,22 @@ class EmbedderExternalViewEmbedder final : public ExternalViewEmbedder {
     uint64_t direct_tex_quads = 0;
     uint64_t fallback_slices = 0;
     std::unordered_map<std::string, uint64_t> fallback_reasons;
+
+    void RecordDirect(const DenialDirectSlice& slice, bool reused) {
+      ++total_slices;
+      ++direct_slices;
+      if (reused) {
+        ++direct_reused;
+      }
+      direct_shapes += slice.shapes.size();
+      direct_tex_quads += slice.tex_quads.size();
+    }
+
+    void RecordFallback(const char* reason) {
+      ++total_slices;
+      ++fallback_slices;
+      ++fallback_reasons[reason ? reason : "unknown"];
+    }
   };
   DenialDirectAudit denial_direct_audit_;
   void DenialMaybeLogDirectAudit();

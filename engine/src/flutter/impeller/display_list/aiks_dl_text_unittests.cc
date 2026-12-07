@@ -1199,9 +1199,8 @@ TEST_P(AiksTest, FirstPassTransformResetPreservesNestedTranslationForText) {
 
   AiksContext aiks_context(GetContext(), TypographerContextSkia::Make());
   RenderTarget target =
-      aiks_context.GetContentContext()
-          .GetRenderTargetCache()
-          ->CreateOffscreen(*aiks_context.GetContext(), {384, 128}, 1);
+      aiks_context.GetContentContext().GetRenderTargetCache()->CreateOffscreen(
+          *aiks_context.GetContext(), {384, 128}, 1);
   ASSERT_TRUE(target.IsValid());
 
   auto& content_context = aiks_context.GetContentContext();
