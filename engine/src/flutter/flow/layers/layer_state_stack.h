@@ -143,7 +143,7 @@ class LayerStateStack {
    private:
     AutoRestore(LayerStateStack* stack, const DlRect& bounds, int flags)
         : layer_state_stack_(stack),
-          stack_restore_count_(stack->stack_count()) {
+          stack_restore_count_(stack->stack_depth()) {
       if (stack->needs_save_layer(flags)) {
         stack->save_layer(bounds);
       }
@@ -216,7 +216,7 @@ class LayerStateStack {
    private:
     explicit MutatorContext(LayerStateStack* stack)
         : layer_state_stack_(stack),
-          stack_restore_count_(stack->stack_count()) {}
+          stack_restore_count_(stack->stack_depth()) {}
     friend class LayerStateStack;
 
     LayerStateStack* layer_state_stack_;
@@ -318,7 +318,6 @@ class LayerStateStack {
   size_t stack_depth() const { return state_stack_.size(); }
 
  private:
-  size_t stack_count() const { return state_stack_.size(); }
   void restore_to_count(size_t restore_count);
   void reapply_all(bool skip_ancestor_clips = false);
 

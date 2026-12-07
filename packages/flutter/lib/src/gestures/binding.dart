@@ -81,10 +81,11 @@ class _Resampler {
   Stopwatch _frameTimeAge = Stopwatch(); // flutter_ignore: stopwatch (see analyze.dart)
   // Ignore context: This is tested safely outside of FakeAsync.
 
-  // Last sample time and time stamp of last event.
-  //
-  // Only used for debugPrint of resampling margin.
+  // Last sample time, used for the monotonicity guard across active
+  // contacts and debugPrint of resampling margin.
   Duration _lastSampleTime = Duration.zero;
+
+  // Time stamp of last event, only used for debugPrint of resampling margin.
   Duration _lastEventTime = Duration.zero;
 
   // Callback used to handle pointer events.

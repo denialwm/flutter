@@ -48,6 +48,7 @@
 #include "third_party/skia/include/core/SkData.h"
 #include "third_party/skia/include/core/SkFont.h"
 #include "third_party/skia/include/core/SkFontMgr.h"
+#include "third_party/skia/include/core/SkFontStyle.h"
 #include "third_party/skia/include/core/SkTextBlob.h"
 #include "txt/platform.h"
 
@@ -143,7 +144,6 @@ struct TestCase {
   uint32_t height = 512;
   uint32_t warmup_iters = 5;
   uint32_t bench_iters = 40;
-  bool use_msaa = true;
   sk_sp<DisplayList> dl;
   std::vector<WireShape> shapes;
   std::vector<WireGradStop> grad_stops;
@@ -274,6 +274,30 @@ struct CaseBuilder {
     }
   }
 
+  static WireShape MakeShape(uint32_t kind,
+                             float l,
+                             float t,
+                             float r,
+                             float b,
+                             std::array<float, 4> rgba,
+                             bool aa,
+                             uint32_t clip_first,
+                             uint32_t clip_count,
+                             float opacity = 1.0f) {
+    WireShape s = {};
+    s.kind = kind;
+    s.aa = aa ? 1u : 0u;
+    s.clip_first = clip_first;
+    s.clip_count = clip_count;
+    s.rect[0] = l;
+    s.rect[1] = t;
+    s.rect[2] = r;
+    s.rect[3] = b;
+    std::memcpy(s.rgba, rgba.data(), sizeof(s.rgba));
+    s.opacity = opacity;
+    return s;
+  }
+
   void ClearBg(float r, float g, float b, float a) {
     AddRect(0, 0, static_cast<float>(tc.width), static_cast<float>(tc.height),
             {r, g, b, a}, false);
@@ -293,18 +317,8 @@ struct CaseBuilder {
     paint.setColor(MakeDlColor(rgba[0], rgba[1], rgba[2], rgba[3]));
     dl.DrawRect(DlRect::MakeLTRB(l, t, r, b), paint);
 
-    WireShape s = {};
-    s.kind = 0;
-    s.aa = aa ? 1 : 0;
-    s.clip_first = clip_first;
-    s.clip_count = clip_count;
-    s.rect[0] = l;
-    s.rect[1] = t;
-    s.rect[2] = r;
-    s.rect[3] = b;
-    std::memcpy(s.rgba, rgba.data(), sizeof(s.rgba));
-    s.opacity = opacity;
-    PushShape(s);
+    PushShape(MakeShape(0, l, t, r, b, rgba, aa, clip_first, clip_count,
+                        opacity));
   }
 
   void AddRRect(float l,
@@ -335,19 +349,10 @@ struct CaseBuilder {
         DlRoundRect::MakeRectRadii(DlRect::MakeLTRB(l, t, r, b), dl_radii),
         paint);
 
-    WireShape s = {};
-    s.kind = 1;
-    s.aa = aa ? 1 : 0;
-    s.clip_first = clip_first;
-    s.clip_count = clip_count;
-    s.rect[0] = l;
-    s.rect[1] = t;
-    s.rect[2] = r;
-    s.rect[3] = b;
+    WireShape s =
+        MakeShape(1, l, t, r, b, rgba, aa, clip_first, clip_count, opacity);
     std::memcpy(s.radii, radii.data(), sizeof(s.radii));
-    std::memcpy(s.rgba, rgba.data(), sizeof(s.rgba));
     s.stroke_width = stroke_width;
-    s.opacity = opacity;
     PushShape(s);
   }
 
@@ -384,19 +389,10 @@ struct CaseBuilder {
     }
     dl.DrawCircle(DlPoint(cx, cy), rad, paint);
 
-    WireShape s = {};
-    s.kind = 2;
-    s.aa = aa ? 1 : 0;
-    s.clip_first = clip_first;
-    s.clip_count = clip_count;
-    s.rect[0] = cx - rad;
-    s.rect[1] = cy - rad;
-    s.rect[2] = cx + rad;
-    s.rect[3] = cy + rad;
-    for (int i = 0; i < 8; ++i) s.radii[i] = rad;
-    std::memcpy(s.rgba, rgba.data(), sizeof(s.rgba));
+    WireShape s = MakeShape(2, cx - rad, cy - rad, cx + rad, cy + rad, rgba, aa,
+                            clip_first, clip_count, opacity);
+    std::fill(std::begin(s.radii), std::end(s.radii), rad);
     s.stroke_width = stroke_width;
-    s.opacity = opacity;
     PushShape(s);
   }
 
@@ -418,18 +414,8 @@ struct CaseBuilder {
     }
     dl.DrawOval(DlRect::MakeLTRB(l, t, r, b), paint);
 
-    WireShape s = {};
-    s.kind = 3;
-    s.aa = aa ? 1 : 0;
-    s.clip_first = clip_first;
-    s.clip_count = clip_count;
-    s.rect[0] = l;
-    s.rect[1] = t;
-    s.rect[2] = r;
-    s.rect[3] = b;
-    std::memcpy(s.rgba, rgba.data(), sizeof(s.rgba));
+    WireShape s = MakeShape(3, l, t, r, b, rgba, aa, clip_first, clip_count);
     s.stroke_width = stroke_width;
-    s.opacity = 1.0f;
     PushShape(s);
   }
 
@@ -469,21 +455,12 @@ struct CaseBuilder {
       tc.grad_stops.push_back(gs);
     }
 
-    WireShape s = {};
-    s.kind = 1;
-    s.aa = 1;
+    WireShape s = MakeShape(1, l, t, r, b, {0.0f, 0.0f, 0.0f, paint_alpha},
+                            /*aa=*/true, clip_first, clip_count);
     s.tile_mode = static_cast<uint32_t>(tile_mode);
-    s.clip_first = clip_first;
-    s.clip_count = clip_count;
     s.grad_first = g_first;
     s.grad_count = static_cast<uint32_t>(colors.size());
-    s.rect[0] = l;
-    s.rect[1] = t;
-    s.rect[2] = r;
-    s.rect[3] = b;
-    for (int i = 0; i < 8; ++i) s.radii[i] = rad;
-    s.rgba[3] = paint_alpha;
-    s.opacity = 1.0f;
+    std::fill(std::begin(s.radii), std::end(s.radii), rad);
     s.grad_pts[0] = start.x;
     s.grad_pts[1] = start.y;
     s.grad_pts[2] = end.x;
@@ -507,19 +484,10 @@ struct CaseBuilder {
     dl.DrawRoundRect(
         DlRoundRect::MakeRectRadius(DlRect::MakeLTRB(l, t, r, b), rad), paint);
 
-    WireShape s = {};
-    s.kind = 4;
-    s.aa = 1;
-    s.clip_first = clip_first;
-    s.clip_count = clip_count;
-    s.rect[0] = l;
-    s.rect[1] = t;
-    s.rect[2] = r;
-    s.rect[3] = b;
-    for (int i = 0; i < 8; ++i) s.radii[i] = rad;
-    std::memcpy(s.rgba, rgba.data(), sizeof(s.rgba));
+    WireShape s =
+        MakeShape(4, l, t, r, b, rgba, /*aa=*/true, clip_first, clip_count);
+    std::fill(std::begin(s.radii), std::end(s.radii), rad);
     s.blur_sigma = sigma;
-    s.opacity = 1.0f;
     PushShape(s);
   }
 
@@ -536,20 +504,12 @@ struct CaseBuilder {
 
     const auto [e_first, e_count] = TessellatePathToEdges(path, tc.edges);
     const DlRect bounds = path.GetBounds();
-    WireShape s = {};
-    s.kind = 5;
-    s.aa = aa ? 1 : 0;
+    WireShape s = MakeShape(5, bounds.GetLeft(), bounds.GetTop(),
+                            bounds.GetRight(), bounds.GetBottom(), rgba, aa,
+                            clip_first, clip_count, opacity);
     s.even_odd = path.GetFillType() == DlPathFillType::kOdd ? 1 : 0;
-    s.clip_first = clip_first;
-    s.clip_count = clip_count;
     s.edge_first = e_first;
     s.edge_count = e_count;
-    s.rect[0] = bounds.GetLeft();
-    s.rect[1] = bounds.GetTop();
-    s.rect[2] = bounds.GetRight();
-    s.rect[3] = bounds.GetBottom();
-    std::memcpy(s.rgba, rgba.data(), sizeof(s.rgba));
-    s.opacity = opacity;
     PushShape(s);
   }
 
@@ -624,10 +584,10 @@ struct CaseBuilder {
                                 clip_first, clip_count, step_idx});
   }
 
-  uint32_t PushClipRect(float l, float t, float r, float b) {
+  uint32_t PushClip(uint32_t kind, float l, float t, float r, float b) {
     const uint32_t idx = static_cast<uint32_t>(tc.clips.size());
     WireClip c = {};
-    c.kind = 0;
+    c.kind = kind;
     c.rect[0] = l;
     c.rect[1] = t;
     c.rect[2] = r;
@@ -636,45 +596,29 @@ struct CaseBuilder {
     return idx;
   }
 
+  uint32_t PushClipRect(float l, float t, float r, float b) {
+    return PushClip(0, l, t, r, b);
+  }
+
   uint32_t PushClipRRect(float l, float t, float r, float b, float rad) {
-    const uint32_t idx = static_cast<uint32_t>(tc.clips.size());
-    WireClip c = {};
-    c.kind = 1;
-    c.rect[0] = l;
-    c.rect[1] = t;
-    c.rect[2] = r;
-    c.rect[3] = b;
-    for (int i = 0; i < 8; ++i) c.radii[i] = rad;
-    tc.clips.push_back(c);
+    const uint32_t idx = PushClip(1, l, t, r, b);
+    std::fill(std::begin(tc.clips[idx].radii), std::end(tc.clips[idx].radii),
+              rad);
     return idx;
   }
 
   uint32_t PushClipOval(float l, float t, float r, float b) {
-    const uint32_t idx = static_cast<uint32_t>(tc.clips.size());
-    WireClip c = {};
-    c.kind = 2;
-    c.rect[0] = l;
-    c.rect[1] = t;
-    c.rect[2] = r;
-    c.rect[3] = b;
-    tc.clips.push_back(c);
-    return idx;
+    return PushClip(2, l, t, r, b);
   }
 
   uint32_t PushClipPath(const DlPath& path) {
     const auto [e_first, e_count] = TessellatePathToEdges(path, tc.edges);
     const DlRect bounds = path.GetBounds();
-    const uint32_t idx = static_cast<uint32_t>(tc.clips.size());
-    WireClip c = {};
-    c.kind = 3;
-    c.even_odd = path.GetFillType() == DlPathFillType::kOdd ? 1 : 0;
-    c.edge_first = e_first;
-    c.edge_count = e_count;
-    c.rect[0] = bounds.GetLeft();
-    c.rect[1] = bounds.GetTop();
-    c.rect[2] = bounds.GetRight();
-    c.rect[3] = bounds.GetBottom();
-    tc.clips.push_back(c);
+    const uint32_t idx = PushClip(3, bounds.GetLeft(), bounds.GetTop(),
+                                  bounds.GetRight(), bounds.GetBottom());
+    tc.clips[idx].even_odd = path.GetFillType() == DlPathFillType::kOdd ? 1 : 0;
+    tc.clips[idx].edge_first = e_first;
+    tc.clips[idx].edge_count = e_count;
     return idx;
   }
 
@@ -1265,9 +1209,12 @@ int main(int argc, char** argv) {
   for (VkPhysicalDevice cand : phys_list) {
     VkPhysicalDeviceProperties props = {};
     vk_get_props(cand, &props);
-    if (props.vendorID == 0x1002u) {
+    if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
       vk_phys = cand;
       break;
+    }
+    if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+      vk_phys = cand;
     }
   }
   uint32_t qf_count = 0;
@@ -1339,12 +1286,30 @@ int main(int argc, char** argv) {
   }
 
   sk_sp<SkFontMgr> font_mgr = txt::GetDefaultFontManager();
-  sk_sp<SkData> font_data =
-      SkData::MakeFromFileName("/usr/share/fonts/noto/NotoSans-Regular.ttf");
-  sk_sp<SkTypeface> typeface =
-      font_data ? font_mgr->makeFromData(font_data) : nullptr;
+  constexpr const char* kFontPaths[] = {
+      "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+      "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+      "/usr/share/fonts/TTF/DejaVuSans.ttf",
+      "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+      "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
+      "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+      "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+  };
+  sk_sp<SkTypeface> typeface;
+  for (const char* path : kFontPaths) {
+    if (sk_sp<SkData> font_data = SkData::MakeFromFileName(path)) {
+      typeface = font_mgr->makeFromData(font_data);
+      if (typeface) {
+        break;
+      }
+    }
+  }
   if (!typeface) {
-    std::cerr << "Failed to load /usr/share/fonts/noto/NotoSans-Regular.ttf\n";
+    typeface = font_mgr->legacyMakeTypeface(nullptr, SkFontStyle::Normal());
+  }
+  if (!typeface) {
+    std::cerr << "Failed to load sans-serif font (tried " << kFontPaths[0]
+              << " and system fallbacks)\n";
     return 1;
   }
 
@@ -1372,26 +1337,15 @@ int main(int argc, char** argv) {
     }
 
     RenderTargetAllocator allocator(context->GetResourceAllocator());
-    RenderTarget target =
-        tc.use_msaa
-            ? allocator.CreateOffscreenMSAA(
-                  *context, size, 1, "GoldenMSAA",
-                  RenderTarget::AttachmentConfigMSAA{
-                      .storage_mode = StorageMode::kDeviceTransient,
-                      .resolve_storage_mode = StorageMode::kDevicePrivate,
-                      .load_action = LoadAction::kClear,
-                      .store_action = StoreAction::kMultisampleResolve,
-                      .clear_color = Color::BlackTransparent()},
-                  RenderTarget::kDefaultStencilAttachmentConfig, nullptr,
-                  texture)
-            : allocator.CreateOffscreen(
-                  *context, size, 1, "GoldenSingle",
-                  RenderTarget::AttachmentConfig{
-                      .storage_mode = StorageMode::kDevicePrivate,
-                      .load_action = LoadAction::kClear,
-                      .store_action = StoreAction::kStore,
-                      .clear_color = Color::BlackTransparent()},
-                  RenderTarget::kDefaultStencilAttachmentConfig, texture);
+    RenderTarget target = allocator.CreateOffscreenMSAA(
+        *context, size, 1, "GoldenMSAA",
+        RenderTarget::AttachmentConfigMSAA{
+            .storage_mode = StorageMode::kDeviceTransient,
+            .resolve_storage_mode = StorageMode::kDevicePrivate,
+            .load_action = LoadAction::kClear,
+            .store_action = StoreAction::kMultisampleResolve,
+            .clear_color = Color::BlackTransparent()},
+        RenderTarget::kDefaultStencilAttachmentConfig, nullptr, texture);
 
     auto render_once = [&]() -> std::pair<double, double> {
       const auto t0 = std::chrono::steady_clock::now();

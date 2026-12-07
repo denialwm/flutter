@@ -310,18 +310,6 @@ class EmbedderExternalViewEmbedder final : public ExternalViewEmbedder {
   void SetExistingDamageCallback(
       ExistingDamageCallback existing_damage_callback);
 
-  // Per-op counters collected when DENIAL_DL_OP_AUDIT=1.
-  struct DenialDlOpStats {
-    uint64_t all_calls = 0;
-    uint64_t all_px = 0;
-    uint64_t ren_calls = 0;
-    uint64_t ren_px = 0;
-    uint64_t blocked_slices = 0;
-    uint64_t blocked_ren_slices = 0;
-    uint64_t blocked_ren_px = 0;
-    uint8_t tier = 3;  // 1 = core direct, 2 = +grad/stroke/tint, 3 = exotic
-  };
-
  private:
   friend class EmbedderExternalViewEmbedderTestPeer;
 
@@ -380,12 +368,30 @@ class EmbedderExternalViewEmbedder final : public ExternalViewEmbedder {
   const void* denial_frame_tree_ = nullptr;
   int64_t denial_next_cut_ = 0;
   uint32_t denial_preroll_open_materials_ = 0;
-  bool denial_slice_has_large_backdrop_ = false;
-  bool denial_slice_split_ = false;
-  uint32_t denial_slice_splits_ = 0;
-  int64_t* denial_last_large_after_cut_ = nullptr;
-  size_t denial_last_large_depth_ = 0;
-  bool denial_last_large_full_frame_ = false;
+  struct DenialSliceSplitState {
+    bool has_large_backdrop = false;
+    bool split = false;
+    uint32_t splits = 0;
+    int64_t* last_large_after_cut = nullptr;
+    size_t last_large_depth = 0;
+    bool last_large_full_frame = false;
+
+    void SetLastLarge(int64_t* after_cut, size_t depth, bool full_frame) {
+      last_large_after_cut = after_cut;
+      last_large_depth = depth;
+      last_large_full_frame = full_frame;
+    }
+
+    void ClearLastLarge() { SetLastLarge(nullptr, 0, false); }
+
+    void Reset() {
+      has_large_backdrop = false;
+      split = false;
+      splits = 0;
+      ClearLastLarge();
+    }
+  };
+  DenialSliceSplitState denial_slice_split_;
   std::unordered_map<int64_t, DenialCutEntry> denial_cuts_;
   std::unordered_map<int64_t, DenialViewSlices> denial_slices_;
   std::shared_ptr<TextureRegistry> denial_texture_registry_;
@@ -456,7 +462,6 @@ class EmbedderExternalViewEmbedder final : public ExternalViewEmbedder {
     fml::TimeDelta recompose_max;
   };
   const bool denial_layered_audit_enabled_;
-  const bool denial_dl_op_audit_enabled_;
   const bool denial_direct_draw_enabled_;
   const bool denial_direct_audit_enabled_;
   std::unordered_map<int64_t, DenialLayeredAudit> denial_layered_audits_;
@@ -476,33 +481,6 @@ class EmbedderExternalViewEmbedder final : public ExternalViewEmbedder {
   DenialDirectAudit denial_direct_audit_;
   void DenialMaybeLogDirectAudit();
 
-  // Cumulative DisplayList opcode & paint-attribute census across frames when
-  // DENIAL_DL_OP_AUDIT=1, logged every 3 seconds so a live UI tour measures
-  // what Stagecraft direct-draw needs and what each tier saves.
-  struct DenialDlOpCensus {
-    fml::TimePoint last_report;
-    bool initialized = false;
-    uint64_t frames = 0;
-    uint64_t slices = 0;
-    uint64_t rendered_slices = 0;
-    uint64_t total_slice_px = 0;
-    uint64_t total_ren_slice_px = 0;
-    uint64_t tier1_slices = 0;
-    uint64_t tier2_slices = 0;
-    uint64_t ren_tier1_slices = 0;
-    uint64_t ren_tier2_slices = 0;
-    uint64_t ren_tier1_px = 0;
-    uint64_t ren_tier2_px = 0;
-    fml::TimeDelta rendered_time;
-    std::unordered_map<std::string, DenialDlOpStats> ops;
-  };
-  DenialDlOpCensus denial_dl_op_census_;
-  void DenialAuditSliceOps(const sk_sp<DisplayList>& display_list,
-                           const DlIRect& bounds,
-                           const DlMatrix& surface_transform,
-                           bool rendered,
-                           fml::TimeDelta render_time);
-  void DenialMaybeLogDlOpCensus();
   // Returns the counters for the frame being submitted, logging and
   // restarting the interval first when a second has passed, or nullptr when
   // the audit is off.

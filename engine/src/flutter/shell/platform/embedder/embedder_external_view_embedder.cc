@@ -12,7 +12,6 @@
 #include <iomanip>
 #include <sstream>
 #include <string>
-#include <unordered_set>
 #include <utility>
 
 #include "flutter/common/constants.h"
@@ -79,10 +78,6 @@ static bool DenialEnvFlagEnabled(const char* name, const char* fallback = nullpt
 // the legacy DENIA_ spelling; 1, true, yes or on, trimmed, any case.
 static bool DenialRenderAuditRequested() {
   return DenialEnvFlagEnabled("DENIAL_RENDER_AUDIT", "DENIA_RENDER_AUDIT");
-}
-
-static bool DenialDlOpAuditRequested() {
-  return DenialEnvFlagEnabled("DENIAL_DL_OP_AUDIT");
 }
 
 static bool DenialDirectDrawRequested() {
@@ -206,7 +201,6 @@ EmbedderExternalViewEmbedder::EmbedderExternalViewEmbedder(
       create_render_target_callback_(create_render_target_callback),
       present_callback_(present_callback),
       denial_layered_audit_enabled_(DenialRenderAuditRequested()),
-      denial_dl_op_audit_enabled_(DenialDlOpAuditRequested()),
       denial_direct_draw_enabled_(DenialDirectDrawRequested()),
       denial_direct_audit_enabled_(DenialDirectAuditRequested()) {
   FML_DCHECK(create_render_target_callback_);
@@ -226,12 +220,7 @@ DenialOutputMode EmbedderExternalViewEmbedder::DenialBeginOutputFrame(
   denial_composer_pinned_ = false;
   denial_composer_ineligible_ = nullptr;
   denial_preroll_open_materials_ = 0;
-  denial_slice_has_large_backdrop_ = false;
-  denial_slice_split_ = false;
-  denial_slice_splits_ = 0;
-  denial_last_large_after_cut_ = nullptr;
-  denial_last_large_depth_ = 0;
-  denial_last_large_full_frame_ = false;
+  denial_slice_split_.Reset();
   if (denial_scene_composer_.has_value() &&
       flutter_view_id < kFlutterImplicitViewId) {
     denial_ticket_ = denial_scene_composer_->begin(
@@ -322,12 +311,7 @@ int64_t EmbedderExternalViewEmbedder::DenialRegisterCut(
     --denial_preroll_open_materials_;
   }
   if (entry.kind != DenialCutEntry::Kind::kSliceBreak) {
-    denial_slice_has_large_backdrop_ = false;
-    denial_slice_split_ = false;
-    denial_slice_splits_ = 0;
-    denial_last_large_after_cut_ = nullptr;
-    denial_last_large_depth_ = 0;
-    denial_last_large_full_frame_ = false;
+    denial_slice_split_.Reset();
   }
   if (denial_scene_composer_.has_value() &&
       denial_composer_ineligible_ == nullptr) {
@@ -348,8 +332,9 @@ int64_t EmbedderExternalViewEmbedder::DenialMaybeBreakSlice(
     return -1;
   }
   constexpr uint32_t kMaxSplitsPerSection = 4;
+  DenialSliceSplitState& s = denial_slice_split_;
   auto emit_break = [&]() -> int64_t {
-    ++denial_slice_splits_;
+    ++s.splits;
     DenialCutEntry entry;
     entry.kind = DenialCutEntry::Kind::kSliceBreak;
     return DenialRegisterCut(
@@ -358,14 +343,11 @@ int64_t EmbedderExternalViewEmbedder::DenialMaybeBreakSlice(
         std::move(entry));
   };
   if (!can_split) {
-    if (denial_slice_has_large_backdrop_ && !denial_slice_split_ &&
-        denial_last_large_after_cut_ != nullptr &&
-        denial_slice_splits_ < kMaxSplitsPerSection) {
-      denial_slice_split_ = true;
-      *denial_last_large_after_cut_ = emit_break();
-      denial_last_large_after_cut_ = nullptr;
-      denial_last_large_depth_ = 0;
-      denial_last_large_full_frame_ = false;
+    if (s.has_large_backdrop && !s.split && s.last_large_after_cut != nullptr &&
+        s.splits < kMaxSplitsPerSection) {
+      s.split = true;
+      *s.last_large_after_cut = emit_break();
+      s.ClearLastLarge();
     }
     return -1;
   }
@@ -388,17 +370,15 @@ int64_t EmbedderExternalViewEmbedder::DenialMaybeBreakSlice(
   const bool large = unclipped_area * 5 >= frame_area * 2;
   const bool full_frame = clipped_area * 50 >= frame_area * 49;
   if (large) {
-    if (denial_last_large_after_cut_ != nullptr && !denial_slice_split_) {
-      if (denial_last_large_full_frame_ && full_frame) {
+    if (s.last_large_after_cut != nullptr && !s.split) {
+      if (s.last_large_full_frame && full_frame) {
         // Keep consecutive full-frame static backdrop layers (background fill,
         // wallpaper, backdrop scrim) merged in one slice to avoid extra
         // full-screen textures and Stagecraft overdraw.
-        denial_last_large_after_cut_ = after_cut_slot;
-        denial_last_large_depth_ = state_depth;
-        denial_last_large_full_frame_ = true;
+        s.SetLastLarge(after_cut_slot, state_depth, true);
         return -1;
       }
-      if (denial_slice_splits_ < kMaxSplitsPerSection) {
+      if (s.splits < kMaxSplitsPerSection) {
         // Consecutive large layers where at least one is sub-screen or
         // translating (such as wallpaper followed by a sliding launcher page,
         // or two adjacent pages in a PageView): give each its own slice so
@@ -406,45 +386,36 @@ int64_t EmbedderExternalViewEmbedder::DenialMaybeBreakSlice(
         // re-rasterizing.
         const int64_t cut_id = emit_break();
         int64_t before_cut = -1;
-        if (denial_last_large_depth_ <= state_depth) {
-          *denial_last_large_after_cut_ = cut_id;
+        if (s.last_large_depth <= state_depth) {
+          *s.last_large_after_cut = cut_id;
         } else {
           before_cut = cut_id;
         }
-        denial_last_large_after_cut_ = after_cut_slot;
-        denial_last_large_depth_ = state_depth;
-        denial_last_large_full_frame_ = full_frame;
+        s.SetLastLarge(after_cut_slot, state_depth, full_frame);
         return before_cut;
       }
     }
-    if (denial_slice_split_ && denial_slice_splits_ < kMaxSplitsPerSection) {
+    if (s.split && s.splits < kMaxSplitsPerSection) {
       // A large layer (such as a shade or PIN scrim) arrived after small
       // layers: isolate it in its own slice so neither small foreground layers
       // nor the static backdrop behind it force full-screen repaints.
-      denial_slice_has_large_backdrop_ = true;
-      denial_slice_split_ = false;
-      denial_last_large_after_cut_ = after_cut_slot;
-      denial_last_large_depth_ = state_depth;
-      denial_last_large_full_frame_ = full_frame;
+      s.has_large_backdrop = true;
+      s.split = false;
+      s.SetLastLarge(after_cut_slot, state_depth, full_frame);
       return emit_break();
     }
-    if (!denial_slice_split_) {
-      denial_slice_has_large_backdrop_ = true;
-      denial_last_large_after_cut_ = after_cut_slot;
-      denial_last_large_depth_ = state_depth;
-      denial_last_large_full_frame_ = full_frame;
+    if (!s.split) {
+      s.has_large_backdrop = true;
+      s.SetLastLarge(after_cut_slot, state_depth, full_frame);
     }
     return -1;
   }
-  if (denial_slice_has_large_backdrop_ && !denial_slice_split_ &&
-      denial_slice_splits_ < kMaxSplitsPerSection) {
-    denial_slice_split_ = true;
+  if (s.has_large_backdrop && !s.split && s.splits < kMaxSplitsPerSection) {
+    s.split = true;
     const int64_t cut_id = emit_break();
-    int64_t* prev_after = denial_last_large_after_cut_;
-    const size_t prev_depth = denial_last_large_depth_;
-    denial_last_large_after_cut_ = nullptr;
-    denial_last_large_depth_ = 0;
-    denial_last_large_full_frame_ = false;
+    int64_t* prev_after = s.last_large_after_cut;
+    const size_t prev_depth = s.last_large_depth;
+    s.ClearLastLarge();
     if (prev_after != nullptr && prev_depth <= state_depth) {
       *prev_after = cut_id;
       return -1;
@@ -536,700 +507,6 @@ EmbedderExternalViewEmbedder::DenialLayeredAuditFrame(int64_t flutter_view_id) {
   return &audit;
 }
 
-namespace {
-
-const char* DenialColorSourceName(DlColorSourceType type) {
-  switch (type) {
-    case DlColorSourceType::kImage:
-      return "img_src";
-    case DlColorSourceType::kLinearGradient:
-      return "linear_grad";
-    case DlColorSourceType::kRadialGradient:
-      return "radial_grad";
-    case DlColorSourceType::kConicalGradient:
-      return "conical_grad";
-    case DlColorSourceType::kSweepGradient:
-      return "sweep_grad";
-    case DlColorSourceType::kRuntimeEffect:
-      return "runtime_fx";
-  }
-  return "src_other";
-}
-
-const char* DenialColorFilterName(DlColorFilterType type) {
-  switch (type) {
-    case DlColorFilterType::kBlend:
-      return "cf_blend";
-    case DlColorFilterType::kMatrix:
-      return "cf_matrix";
-    case DlColorFilterType::kSrgbToLinearGamma:
-    case DlColorFilterType::kLinearToSrgbGamma:
-      return "cf_gamma";
-  }
-  return "cf_other";
-}
-
-const char* DenialImageFilterName(DlImageFilterType type) {
-  switch (type) {
-    case DlImageFilterType::kWindowSurface:
-      return "if_window";
-    case DlImageFilterType::kBlur:
-      return "if_blur";
-    case DlImageFilterType::kGlass:
-      return "if_glass";
-    case DlImageFilterType::kDilate:
-      return "if_dilate";
-    case DlImageFilterType::kErode:
-      return "if_erode";
-    case DlImageFilterType::kMatrix:
-      return "if_matrix";
-    case DlImageFilterType::kRuntimeEffect:
-      return "if_runtime";
-    case DlImageFilterType::kColorFilter:
-      return "if_cf";
-    case DlImageFilterType::kCompose:
-      return "if_compose";
-    case DlImageFilterType::kLocalMatrix:
-      return "if_local_mat";
-  }
-  return "if_other";
-}
-
-class DenialDlOpWalker final : public virtual DlOpReceiver {
- public:
-  DenialDlOpWalker(
-      std::unordered_map<std::string,
-                         EmbedderExternalViewEmbedder::DenialDlOpStats>& ops,
-      const DlRect& slice_clip,
-      const DlMatrix& surface_transform,
-      bool rendered)
-      : ops_(ops),
-        slice_clip_(slice_clip),
-        rendered_(rendered),
-        matrix_(surface_transform) {}
-
-  void setAntiAlias(bool aa) override { aa_ = aa; }
-  void setDrawStyle(DlDrawStyle style) override { style_ = style; }
-  void setColor(DlColor color) override { color_ = color; }
-  void setStrokeWidth(float width) override { stroke_width_ = width; }
-  void setStrokeMiter(float limit) override {}
-  void setStrokeCap(DlStrokeCap cap) override {}
-  void setStrokeJoin(DlStrokeJoin join) override {}
-  void setColorSource(const DlColorSource* source) override {
-    color_source_ = source ? std::optional<DlColorSourceType>(source->type())
-                           : std::nullopt;
-  }
-  void setColorFilter(const DlColorFilter* filter) override {
-    color_filter_ = filter ? std::optional<DlColorFilterType>(filter->type())
-                           : std::nullopt;
-  }
-  void setInvertColors(bool invert) override { invert_ = invert; }
-  void setBlendMode(DlBlendMode mode) override { blend_ = mode; }
-  void setMaskFilter(const DlMaskFilter* filter) override {
-    mask_filter_ = filter != nullptr;
-  }
-  void setImageFilter(const DlImageFilter* filter) override {
-    image_filter_ = filter ? std::optional<DlImageFilterType>(filter->type())
-                           : std::nullopt;
-  }
-
-  void save() override { stack_.push_back({matrix_, clip_}); }
-  void saveLayer(const DlRect& bounds,
-                 const SaveLayerOptions options,
-                 const DlImageFilter* backdrop,
-                 std::optional<int64_t> backdrop_id) override {
-    stack_.push_back({matrix_, clip_});
-    std::string key = "saveLayer";
-    std::vector<std::string> tags;
-    uint8_t tier = 2;
-    if (backdrop || options.contains_backdrop_filter()) {
-      tags.push_back("backdrop");
-      tier = 3;
-    }
-    if (options.renders_with_attributes()) {
-      if (blend_ != DlBlendMode::kSrcOver) {
-        tags.push_back("blend=" + std::to_string(static_cast<int>(blend_)));
-        tier = 3;
-      }
-      if (color_filter_.has_value()) {
-        tags.push_back(DenialColorFilterName(*color_filter_));
-        tier = (*color_filter_ == DlColorFilterType::kBlend) ? std::max<uint8_t>(tier, 2) : 3;
-      }
-      if (image_filter_.has_value()) {
-        tags.push_back(DenialImageFilterName(*image_filter_));
-        tier = 3;
-      }
-      if (invert_) {
-        tags.push_back("invert");
-        tier = 3;
-      }
-      if (color_.getAlpha() < 255) {
-        tags.push_back("opacity");
-      }
-    }
-    if (!tags.empty()) {
-      key += "[";
-      for (size_t i = 0; i < tags.size(); ++i) {
-        if (i > 0) key += ",";
-        key += tags[i];
-      }
-      key += "]";
-    }
-    const uint64_t px =
-        options.bounds_from_caller() ? RectPixels(bounds) : ClipPixels();
-    Record(key, px, tier);
-    if (options.bounds_from_caller()) {
-      IntersectClip(bounds);
-    }
-  }
-  void restore() override {
-    if (!stack_.empty()) {
-      matrix_ = stack_.back().matrix;
-      clip_ = stack_.back().clip;
-      stack_.pop_back();
-    }
-  }
-  void translate(DlScalar tx, DlScalar ty) override {
-    matrix_ = matrix_ * DlMatrix::MakeTranslation({tx, ty, 0});
-  }
-  void scale(DlScalar sx, DlScalar sy) override {
-    matrix_ = matrix_ * DlMatrix::MakeScale({sx, sy, 1});
-  }
-  void rotate(DlScalar degrees) override {
-    matrix_ = matrix_ * DlMatrix::MakeRotationZ(DlDegrees(degrees));
-  }
-  void skew(DlScalar sx, DlScalar sy) override {
-    matrix_ = matrix_ * DlMatrix::MakeSkew(sx, sy);
-  }
-  // clang-format off
-  void transform2DAffine(DlScalar mxx, DlScalar mxy, DlScalar mxt,
-                         DlScalar myx, DlScalar myy, DlScalar myt) override {
-    matrix_ = matrix_ * DlMatrix::MakeRow(mxx, mxy, 0, mxt,
-                                          myx, myy, 0, myt,
-                                          0, 0, 1, 0,
-                                          0, 0, 0, 1);
-  }
-  void transformFullPerspective(
-      DlScalar mxx, DlScalar mxy, DlScalar mxz, DlScalar mxt,
-      DlScalar myx, DlScalar myy, DlScalar myz, DlScalar myt,
-      DlScalar mzx, DlScalar mzy, DlScalar mzz, DlScalar mzt,
-      DlScalar mwx, DlScalar mwy, DlScalar mwz, DlScalar mwt) override {
-    matrix_ = matrix_ * DlMatrix::MakeRow(mxx, mxy, mxz, mxt,
-                                          myx, myy, myz, myt,
-                                          mzx, mzy, mzz, mzt,
-                                          mwx, mwy, mwz, mwt);
-  }
-  // clang-format on
-  void transformReset() override { matrix_ = DlMatrix(); }
-
-  void clipRect(const DlRect& rect, DlClipOp clip_op, bool is_aa) override {
-    RecordClip("clipRect", clip_op, is_aa, /*core_shape=*/true);
-    if (clip_op == DlClipOp::kIntersect) {
-      IntersectClip(rect);
-    }
-  }
-  void clipOval(const DlRect& bounds, DlClipOp clip_op, bool is_aa) override {
-    RecordClip("clipOval", clip_op, is_aa, /*core_shape=*/true);
-    if (clip_op == DlClipOp::kIntersect) {
-      IntersectClip(bounds);
-    }
-  }
-  void clipRoundRect(const DlRoundRect& rrect,
-                     DlClipOp clip_op,
-                     bool is_aa) override {
-    RecordClip("clipRoundRect", clip_op, is_aa, /*core_shape=*/true);
-    if (clip_op == DlClipOp::kIntersect) {
-      IntersectClip(rrect.GetBounds());
-    }
-  }
-  void clipRoundSuperellipse(const DlRoundSuperellipse& rse,
-                             DlClipOp clip_op,
-                             bool is_aa) override {
-    RecordClip("clipRoundSuperellipse", clip_op, is_aa, /*core_shape=*/false);
-    if (clip_op == DlClipOp::kIntersect) {
-      IntersectClip(rse.GetBounds());
-    }
-  }
-  void clipPath(const DlPath& path, DlClipOp clip_op, bool is_aa) override {
-    RecordClip("clipPath", clip_op, is_aa, /*core_shape=*/true);
-    if (clip_op == DlClipOp::kIntersect) {
-      IntersectClip(path.GetBounds());
-    }
-  }
-
-  void drawColor(DlColor color, DlBlendMode mode) override {
-    std::string key = "drawColor";
-    uint8_t tier = 2;
-    if (mode != DlBlendMode::kSrcOver) {
-      key += "[blend=" + std::to_string(static_cast<int>(mode)) + "]";
-      tier = 3;
-    }
-    Record(key, ClipPixels(), tier);
-  }
-  void drawPaint() override {
-    RecordDraw("drawPaint", ClipPixels(), /*base_tier=*/2, /*shape_style=*/false);
-  }
-  void drawLine(const DlPoint& p0, const DlPoint& p1) override {
-    const DlRect r = DlRect::MakeLTRB(std::min(p0.x, p1.x), std::min(p0.y, p1.y),
-                                      std::max(p0.x, p1.x), std::max(p0.y, p1.y))
-                         .Expand(std::max(stroke_width_ * 0.5f, 1.0f));
-    RecordDraw("drawLine", RectPixels(r), /*base_tier=*/2, /*shape_style=*/false);
-  }
-  void drawDashedLine(const DlPoint& p0,
-                      const DlPoint& p1,
-                      DlScalar,
-                      DlScalar) override {
-    const DlRect r = DlRect::MakeLTRB(std::min(p0.x, p1.x), std::min(p0.y, p1.y),
-                                      std::max(p0.x, p1.x), std::max(p0.y, p1.y))
-                         .Expand(std::max(stroke_width_ * 0.5f, 1.0f));
-    RecordDraw("drawDashedLine", RectPixels(r), /*base_tier=*/3, /*shape_style=*/false);
-  }
-  void drawRect(const DlRect& rect) override {
-    RecordDraw("drawRect", RectPixels(rect), /*base_tier=*/1, /*shape_style=*/true);
-  }
-  void drawOval(const DlRect& bounds) override {
-    RecordDraw("drawOval", RectPixels(bounds), /*base_tier=*/1, /*shape_style=*/true);
-  }
-  void drawCircle(const DlPoint& center, DlScalar radius) override {
-    const DlRect r = DlRect::MakeLTRB(center.x - radius, center.y - radius,
-                                      center.x + radius, center.y + radius);
-    RecordDraw("drawCircle", RectPixels(r), /*base_tier=*/1, /*shape_style=*/true);
-  }
-  void drawRoundRect(const DlRoundRect& rrect) override {
-    RecordDraw("drawRoundRect", RectPixels(rrect.GetBounds()), /*base_tier=*/1,
-               /*shape_style=*/true);
-  }
-  void drawDiffRoundRect(const DlRoundRect& outer,
-                         const DlRoundRect& inner) override {
-    RecordDraw("drawDiffRoundRect", RectPixels(outer.GetBounds()), /*base_tier=*/2,
-               /*shape_style=*/true);
-  }
-  void drawRoundSuperellipse(const DlRoundSuperellipse& rse) override {
-    RecordDraw("drawRoundSuperellipse", RectPixels(rse.GetBounds()), /*base_tier=*/3,
-               /*shape_style=*/true);
-  }
-  void drawPath(const DlPath& path) override {
-    RecordDraw("drawPath", RectPixels(path.GetBounds()), /*base_tier=*/3,
-               /*shape_style=*/true);
-  }
-  void drawArc(const DlRect& oval_bounds,
-               DlScalar,
-               DlScalar,
-               bool) override {
-    RecordDraw("drawArc", RectPixels(oval_bounds), /*base_tier=*/3,
-               /*shape_style=*/true);
-  }
-  void drawPoints(DlPointMode, uint32_t count, const DlPoint points[]) override {
-    DlRect r;
-    if (count > 0) {
-      DlScalar x0 = points[0].x, y0 = points[0].y, x1 = x0, y1 = y0;
-      for (uint32_t i = 1; i < count; ++i) {
-        x0 = std::min(x0, points[i].x);
-        y0 = std::min(y0, points[i].y);
-        x1 = std::max(x1, points[i].x);
-        y1 = std::max(y1, points[i].y);
-      }
-      r = DlRect::MakeLTRB(x0, y0, x1, y1).Expand(std::max(stroke_width_, 1.0f));
-    }
-    RecordDraw("drawPoints", RectPixels(r), /*base_tier=*/3, /*shape_style=*/false);
-  }
-  void drawVertices(const std::shared_ptr<DlVertices>& vertices,
-                    DlBlendMode) override {
-    const DlRect r = vertices ? vertices->GetBounds() : DlRect();
-    RecordDraw("drawVertices", RectPixels(r), /*base_tier=*/3, /*shape_style=*/false);
-  }
-  void drawImage(const sk_sp<DlImage> image,
-                 const DlPoint& point,
-                 DlImageSampling,
-                 bool render_with_attributes) override {
-    const DlRect r = image ? DlRect::MakeXYWH(point.x, point.y, image->width(),
-                                              image->height())
-                           : DlRect();
-    if (render_with_attributes) {
-      RecordDraw("drawImage", RectPixels(r), /*base_tier=*/1, /*shape_style=*/false);
-    } else {
-      Record("drawImage", RectPixels(r), /*tier=*/1);
-    }
-  }
-  void drawImageRect(const sk_sp<DlImage>,
-                     const DlRect&,
-                     const DlRect& dst,
-                     DlImageSampling,
-                     bool render_with_attributes,
-                     DlSrcRectConstraint) override {
-    if (render_with_attributes) {
-      RecordDraw("drawImageRect", RectPixels(dst), /*base_tier=*/1,
-                 /*shape_style=*/false);
-    } else {
-      Record("drawImageRect", RectPixels(dst), /*tier=*/1);
-    }
-  }
-  void drawImageNine(const sk_sp<DlImage>,
-                     const DlIRect&,
-                     const DlRect& dst,
-                     DlFilterMode,
-                     bool render_with_attributes) override {
-    if (render_with_attributes) {
-      RecordDraw("drawImageNine", RectPixels(dst), /*base_tier=*/2,
-                 /*shape_style=*/false);
-    } else {
-      Record("drawImageNine", RectPixels(dst), /*tier=*/2);
-    }
-  }
-  void drawAtlas(const sk_sp<DlImage>,
-                 const DlRSTransform[],
-                 const DlRect[],
-                 const DlColor[],
-                 int,
-                 DlBlendMode,
-                 DlImageSampling,
-                 const DlRect* cull_rect,
-                 bool render_with_attributes) override {
-    const uint64_t px = cull_rect ? RectPixels(*cull_rect) : ClipPixels();
-    if (render_with_attributes) {
-      RecordDraw("drawAtlas", px, /*base_tier=*/3, /*shape_style=*/false);
-    } else {
-      Record("drawAtlas", px, /*tier=*/3);
-    }
-  }
-  void drawDisplayList(const sk_sp<DisplayList> display_list,
-                       DlScalar) override {
-    if (!display_list || depth_ >= 16) {
-      return;
-    }
-    const PaintState saved = SavePaint();
-    stack_.push_back({matrix_, clip_});
-    ResetPaint();
-    ++depth_;
-    display_list->Dispatch(*this);
-    --depth_;
-    restore();
-    RestorePaint(saved);
-  }
-  void drawText(const std::shared_ptr<DlText>& text,
-                DlScalar x,
-                DlScalar y) override {
-    const DlRect r = text ? text->GetBounds().Shift(x, y) : DlRect();
-    RecordDraw("drawText", RectPixels(r), /*base_tier=*/1, /*shape_style=*/false);
-  }
-  void drawShadow(const DlPath& path,
-                  const DlColor,
-                  const DlScalar elevation,
-                  bool,
-                  DlScalar dpr) override {
-    const DlRect r = path.GetBounds().Expand(std::max(elevation * dpr * 2.0f, 4.0f));
-    Record("drawShadow", RectPixels(r), /*tier=*/3);
-  }
-
-  uint8_t max_tier = 1;
-  std::unordered_set<std::string> exotic_blockers;
-
- private:
-  struct TransformClip {
-    DlMatrix matrix;
-    DlRect clip;
-  };
-  struct PaintState {
-    bool aa = false;
-    DlDrawStyle style = DlDrawStyle::kFill;
-    DlColor color = DlColor::kBlack();
-    float stroke_width = 0;
-    std::optional<DlColorSourceType> color_source;
-    std::optional<DlColorFilterType> color_filter;
-    bool invert = false;
-    DlBlendMode blend = DlBlendMode::kSrcOver;
-    bool mask_filter = false;
-    std::optional<DlImageFilterType> image_filter;
-  };
-
-  PaintState SavePaint() const {
-    return {aa_, style_, color_, stroke_width_, color_source_, color_filter_,
-            invert_, blend_, mask_filter_, image_filter_};
-  }
-  void RestorePaint(const PaintState& s) {
-    aa_ = s.aa;
-    style_ = s.style;
-    color_ = s.color;
-    stroke_width_ = s.stroke_width;
-    color_source_ = s.color_source;
-    color_filter_ = s.color_filter;
-    invert_ = s.invert;
-    blend_ = s.blend;
-    mask_filter_ = s.mask_filter;
-    image_filter_ = s.image_filter;
-  }
-  void ResetPaint() { RestorePaint(PaintState{}); }
-
-  void IntersectClip(const DlRect& local_rect) {
-    const DlRect mapped = local_rect.TransformAndClipBounds(matrix_);
-    clip_ = clip_.Intersection(mapped).value_or(DlRect());
-  }
-
-  uint64_t ClipPixels() const {
-    const std::optional<DlRect> vis = clip_.Intersection(slice_clip_);
-    if (!vis.has_value() || vis->IsEmpty()) {
-      return 0;
-    }
-    return static_cast<uint64_t>(std::ceil(vis->GetWidth())) *
-           static_cast<uint64_t>(std::ceil(vis->GetHeight()));
-  }
-
-  uint64_t RectPixels(const DlRect& local_rect) const {
-    if (local_rect.IsEmpty()) {
-      return 0;
-    }
-    const DlRect mapped = local_rect.TransformAndClipBounds(matrix_);
-    std::optional<DlRect> vis = mapped.Intersection(clip_);
-    if (vis.has_value()) {
-      vis = vis->Intersection(slice_clip_);
-    }
-    if (!vis.has_value() || vis->IsEmpty()) {
-      return 0;
-    }
-    return static_cast<uint64_t>(std::ceil(vis->GetWidth())) *
-           static_cast<uint64_t>(std::ceil(vis->GetHeight()));
-  }
-
-  void RecordClip(const char* name,
-                  DlClipOp clip_op,
-                  bool is_aa,
-                  bool core_shape) {
-    std::string key(name);
-    uint8_t tier = core_shape ? 1 : 3;
-    std::vector<std::string> tags;
-    if (clip_op != DlClipOp::kIntersect) {
-      tags.push_back("diff");
-      tier = 3;
-    }
-    if (!matrix_.IsTranslationScaleOnly()) {
-      tags.push_back("rot");
-      tier = std::max<uint8_t>(tier, 2);
-    }
-    if (!tags.empty()) {
-      key += "[";
-      for (size_t i = 0; i < tags.size(); ++i) {
-        if (i > 0) key += ",";
-        key += tags[i];
-      }
-      key += "]";
-    }
-    Record(key, 0, tier);
-  }
-
-  void RecordDraw(const char* name,
-                  uint64_t px,
-                  uint8_t base_tier,
-                  bool shape_style) {
-    std::string key(name);
-    uint8_t tier = base_tier;
-    std::vector<std::string> tags;
-    if (shape_style && style_ != DlDrawStyle::kFill) {
-      tags.push_back(style_ == DlDrawStyle::kStroke ? "stroke" : "stroke_fill");
-      tier = std::max<uint8_t>(tier, 2);
-    }
-    if (color_source_.has_value()) {
-      tags.push_back(DenialColorSourceName(*color_source_));
-      if (*color_source_ == DlColorSourceType::kLinearGradient ||
-          *color_source_ == DlColorSourceType::kRadialGradient) {
-        tier = std::max<uint8_t>(tier, 2);
-      } else {
-        tier = 3;
-      }
-    }
-    if (color_filter_.has_value()) {
-      tags.push_back(DenialColorFilterName(*color_filter_));
-      tier = (*color_filter_ == DlColorFilterType::kBlend)
-                 ? std::max<uint8_t>(tier, 2)
-                 : 3;
-    }
-    if (mask_filter_) {
-      tags.push_back("blur_mask");
-      tier = 3;
-    }
-    if (image_filter_.has_value()) {
-      tags.push_back(DenialImageFilterName(*image_filter_));
-      tier = 3;
-    }
-    if (blend_ != DlBlendMode::kSrcOver) {
-      tags.push_back("blend=" + std::to_string(static_cast<int>(blend_)));
-      tier = 3;
-    }
-    if (invert_) {
-      tags.push_back("invert");
-      tier = 3;
-    }
-    if (!matrix_.IsTranslationScaleOnly()) {
-      tags.push_back("rot");
-      tier = std::max<uint8_t>(tier, 2);
-    }
-    if (!tags.empty()) {
-      key += "[";
-      for (size_t i = 0; i < tags.size(); ++i) {
-        if (i > 0) key += ",";
-        key += tags[i];
-      }
-      key += "]";
-    }
-    Record(key, px, tier);
-  }
-
-  void Record(const std::string& key, uint64_t px, uint8_t tier) {
-    auto& s = ops_[key];
-    s.tier = std::min(s.tier, tier);
-    ++s.all_calls;
-    s.all_px += px;
-    if (rendered_) {
-      ++s.ren_calls;
-      s.ren_px += px;
-    }
-    if (tier > max_tier) {
-      max_tier = tier;
-    }
-    if (tier >= 3) {
-      exotic_blockers.insert(key);
-    }
-  }
-
-  std::unordered_map<std::string, EmbedderExternalViewEmbedder::DenialDlOpStats>&
-      ops_;
-  DlRect slice_clip_;
-  bool rendered_ = false;
-  DlMatrix matrix_;
-  DlRect clip_ = DlRect::MakeLTRB(-1e7f, -1e7f, 1e7f, 1e7f);
-  std::vector<TransformClip> stack_;
-  int depth_ = 0;
-  bool aa_ = false;
-  DlDrawStyle style_ = DlDrawStyle::kFill;
-  DlColor color_ = DlColor::kBlack();
-  float stroke_width_ = 0;
-  std::optional<DlColorSourceType> color_source_;
-  std::optional<DlColorFilterType> color_filter_;
-  bool invert_ = false;
-  DlBlendMode blend_ = DlBlendMode::kSrcOver;
-  bool mask_filter_ = false;
-  std::optional<DlImageFilterType> image_filter_;
-};
-
-}  // namespace
-
-void EmbedderExternalViewEmbedder::DenialAuditSliceOps(
-    const sk_sp<DisplayList>& display_list,
-    const DlIRect& bounds,
-    const DlMatrix& surface_transform,
-    bool rendered,
-    fml::TimeDelta render_time) {
-  if (!denial_dl_op_audit_enabled_ || !display_list) {
-    return;
-  }
-  const DlRect target_bounds =
-      DlRect::Make(bounds).TransformAndClipBounds(surface_transform);
-  const uint64_t slice_px =
-      static_cast<uint64_t>(std::max<int32_t>(bounds.GetWidth(), 0)) *
-      static_cast<uint64_t>(std::max<int32_t>(bounds.GetHeight(), 0));
-  DenialDlOpWalker walker(denial_dl_op_census_.ops, target_bounds,
-                          surface_transform, rendered);
-  display_list->Dispatch(walker);
-  ++denial_dl_op_census_.slices;
-  denial_dl_op_census_.total_slice_px += slice_px;
-  if (walker.max_tier <= 1) {
-    ++denial_dl_op_census_.tier1_slices;
-  }
-  if (walker.max_tier <= 2) {
-    ++denial_dl_op_census_.tier2_slices;
-  }
-  if (rendered) {
-    ++denial_dl_op_census_.rendered_slices;
-    denial_dl_op_census_.total_ren_slice_px += slice_px;
-    denial_dl_op_census_.rendered_time =
-        denial_dl_op_census_.rendered_time + render_time;
-    if (walker.max_tier <= 1) {
-      ++denial_dl_op_census_.ren_tier1_slices;
-      denial_dl_op_census_.ren_tier1_px += slice_px;
-    }
-    if (walker.max_tier <= 2) {
-      ++denial_dl_op_census_.ren_tier2_slices;
-      denial_dl_op_census_.ren_tier2_px += slice_px;
-    }
-  }
-  for (const std::string& blocker : walker.exotic_blockers) {
-    auto& st = denial_dl_op_census_.ops[blocker];
-    ++st.blocked_slices;
-    if (rendered) {
-      ++st.blocked_ren_slices;
-      st.blocked_ren_px += slice_px;
-    }
-  }
-}
-
-void EmbedderExternalViewEmbedder::DenialMaybeLogDlOpCensus() {
-  if (!denial_dl_op_audit_enabled_) {
-    return;
-  }
-  ++denial_dl_op_census_.frames;
-  const fml::TimePoint now = fml::TimePoint::Now();
-  if (!denial_dl_op_census_.initialized) {
-    denial_dl_op_census_.initialized = true;
-    denial_dl_op_census_.last_report = now;
-    return;
-  }
-  if (now - denial_dl_op_census_.last_report < fml::TimeDelta::FromSeconds(3)) {
-    return;
-  }
-  denial_dl_op_census_.last_report = now;
-  const auto& c = denial_dl_op_census_;
-  const auto pct = [](uint64_t num, uint64_t den) -> double {
-    return den > 0 ? (100.0 * static_cast<double>(num) / static_cast<double>(den))
-                   : 0.0;
-  };
-  FML_LOG(IMPORTANT)
-      << std::fixed << std::setprecision(1)
-      << "Denial DL op census summary frames=" << c.frames
-      << " slices=" << c.slices
-      << " ren_slices=" << c.rendered_slices
-      << " ren_ms=" << c.rendered_time.ToMillisecondsF()
-      << " ren_slice_px=" << (static_cast<double>(c.total_ren_slice_px) / 1e6)
-      << "M"
-      << " tier1_slices=" << pct(c.tier1_slices, c.slices) << "%"
-      << " tier2_slices=" << pct(c.tier2_slices, c.slices) << "%"
-      << " ren_tier1_slices=" << pct(c.ren_tier1_slices, c.rendered_slices) << "%"
-      << " ren_tier2_slices=" << pct(c.ren_tier2_slices, c.rendered_slices) << "%"
-      << " ren_tier1_px=" << pct(c.ren_tier1_px, c.total_ren_slice_px) << "%"
-      << " ren_tier2_px=" << pct(c.ren_tier2_px, c.total_ren_slice_px) << "%"
-      << " distinct_ops=" << c.ops.size();
-  uint64_t total_all_calls = 0;
-  uint64_t total_all_px = 0;
-  for (const auto& [k, s] : c.ops) {
-    total_all_calls += s.all_calls;
-    total_all_px += s.all_px;
-  }
-  std::vector<std::pair<std::string, DenialDlOpStats>> rows(c.ops.begin(),
-                                                            c.ops.end());
-  std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
-    if (a.second.ren_px != b.second.ren_px) {
-      return a.second.ren_px > b.second.ren_px;
-    }
-    if (a.second.all_px != b.second.all_px) {
-      return a.second.all_px > b.second.all_px;
-    }
-    return a.second.all_calls > b.second.all_calls;
-  });
-  for (size_t i = 0; i < rows.size() && i < 60; ++i) {
-    const auto& [key, s] = rows[i];
-    const char* tag = s.tier == 1 ? "TIER1" : (s.tier == 2 ? "TIER2" : "EXOTIC");
-    FML_LOG(IMPORTANT)
-        << std::fixed << std::setprecision(1)
-        << "Denial DL op census row [" << tag << "] " << key
-        << " all_calls=" << s.all_calls << " (" << pct(s.all_calls, total_all_calls) << "%)"
-        << " all_px=" << (static_cast<double>(s.all_px) / 1e6) << "M ("
-        << pct(s.all_px, total_all_px) << "%)"
-        << " ren_calls=" << s.ren_calls
-        << " ren_px=" << (static_cast<double>(s.ren_px) / 1e6) << "M"
-        << " blk_slices=" << s.blocked_slices
-        << " blk_ren_slices=" << s.blocked_ren_slices
-        << " blk_ren_px=" << (static_cast<double>(s.blocked_ren_px) / 1e6) << "M";
-  }
-}
-
 void EmbedderExternalViewEmbedder::DenialMaybeLogDirectAudit() {
   if (!denial_direct_audit_enabled_) {
     return;
@@ -1275,6 +552,131 @@ void EmbedderExternalViewEmbedder::DenialMaybeLogDirectAudit() {
                      << " shapes=" << a.direct_shapes
                      << " tex_quads=" << a.direct_tex_quads << reasons.str();
 }
+
+#ifdef IMPELLER_SUPPORTS_RENDERING
+namespace {
+
+// Base DlOpReceiver that concatenates standard 2D/4x4 transforms onto
+// CurrentMatrix() and forwards all unsupported draw* ops to OnUnsupportedDraw.
+class DenialRejectDrawsReceiver : public virtual DlOpReceiver {
+ public:
+  void translate(DlScalar tx, DlScalar ty) override {
+    CurrentMatrix() = CurrentMatrix() * DlMatrix::MakeTranslation({tx, ty, 0});
+  }
+  void scale(DlScalar sx, DlScalar sy) override {
+    CurrentMatrix() = CurrentMatrix() * DlMatrix::MakeScale({sx, sy, 1});
+  }
+  // clang-format off
+  void transform2DAffine(DlScalar mxx, DlScalar mxy, DlScalar mxt,
+                         DlScalar myx, DlScalar myy, DlScalar myt) override {
+    CurrentMatrix() = CurrentMatrix() * DlMatrix::MakeRow(mxx, mxy, 0, mxt,
+                                                          myx, myy, 0, myt,
+                                                          0, 0, 1, 0,
+                                                          0, 0, 0, 1);
+  }
+  void transformFullPerspective(
+      DlScalar mxx, DlScalar mxy, DlScalar mxz, DlScalar mxt,
+      DlScalar myx, DlScalar myy, DlScalar myz, DlScalar myt,
+      DlScalar mzx, DlScalar mzy, DlScalar mzz, DlScalar mzt,
+      DlScalar mwx, DlScalar mwy, DlScalar mwz, DlScalar mwt) override {
+    CurrentMatrix() = CurrentMatrix() * DlMatrix::MakeRow(mxx, mxy, mxz, mxt,
+                                                          myx, myy, myz, myt,
+                                                          mzx, mzy, mzz, mzt,
+                                                          mwx, mwy, mwz, mwt);
+  }
+  // clang-format on
+
+  void drawColor(DlColor, DlBlendMode) override {
+    OnUnsupportedDraw("drawColor");
+  }
+  void drawPaint() override { OnUnsupportedDraw("drawPaint"); }
+  void drawLine(const DlPoint&, const DlPoint&) override {
+    OnUnsupportedDraw("drawLine");
+  }
+  void drawDashedLine(const DlPoint&,
+                      const DlPoint&,
+                      DlScalar,
+                      DlScalar) override {
+    OnUnsupportedDraw("drawDashedLine");
+  }
+  void drawRect(const DlRect&) override { OnUnsupportedDraw("drawRect"); }
+  void drawOval(const DlRect&) override { OnUnsupportedDraw("drawOval"); }
+  void drawCircle(const DlPoint&, DlScalar) override {
+    OnUnsupportedDraw("drawCircle");
+  }
+  void drawRoundRect(const DlRoundRect&) override {
+    OnUnsupportedDraw("drawRoundRect");
+  }
+  void drawDiffRoundRect(const DlRoundRect&, const DlRoundRect&) override {
+    OnUnsupportedDraw("drawDiffRRect");
+  }
+  void drawRoundSuperellipse(const DlRoundSuperellipse&) override {
+    OnUnsupportedDraw("drawRSE");
+  }
+  void drawPath(const DlPath&) override { OnUnsupportedDraw("drawPath"); }
+  void drawArc(const DlRect&, DlScalar, DlScalar, bool) override {
+    OnUnsupportedDraw("drawArc");
+  }
+  void drawPoints(DlPointMode, uint32_t, const DlPoint[]) override {
+    OnUnsupportedDraw("drawPoints");
+  }
+  void drawVertices(const std::shared_ptr<DlVertices>&, DlBlendMode) override {
+    OnUnsupportedDraw("drawVertices");
+  }
+  void drawImage(const sk_sp<DlImage>,
+                 const DlPoint&,
+                 DlImageSampling,
+                 bool) override {
+    OnUnsupportedDraw("drawImage");
+  }
+  void drawImageRect(const sk_sp<DlImage>,
+                     const DlRect&,
+                     const DlRect&,
+                     DlImageSampling,
+                     bool,
+                     DlSrcRectConstraint) override {
+    OnUnsupportedDraw("drawImageRect");
+  }
+  void drawImageNine(const sk_sp<DlImage>,
+                     const DlIRect&,
+                     const DlRect&,
+                     DlFilterMode,
+                     bool) override {
+    OnUnsupportedDraw("drawImageNine");
+  }
+  void drawAtlas(const sk_sp<DlImage>,
+                 const DlRSTransform[],
+                 const DlRect[],
+                 const DlColor[],
+                 int,
+                 DlBlendMode,
+                 DlImageSampling,
+                 const DlRect*,
+                 bool) override {
+    OnUnsupportedDraw("drawAtlas");
+  }
+  void drawDisplayList(const sk_sp<DisplayList>, DlScalar) override {
+    OnUnsupportedDraw("drawDisplayList");
+  }
+  void drawText(const std::shared_ptr<DlText>&, DlScalar, DlScalar) override {
+    OnUnsupportedDraw("drawText");
+  }
+  void drawShadow(const DlPath&,
+                  const DlColor,
+                  const DlScalar,
+                  bool,
+                  DlScalar) override {
+    OnUnsupportedDraw("drawShadow");
+  }
+
+ protected:
+  ~DenialRejectDrawsReceiver() = default;
+  virtual void OnUnsupportedDraw(const char* op) = 0;
+  virtual DlMatrix& CurrentMatrix() = 0;
+};
+
+}  // namespace
+#endif  // IMPELLER_SUPPORTS_RENDERING
 
 #if defined(IMPELLER_SUPPORTS_RENDERING) && defined(SHELL_ENABLE_VULKAN)
 namespace {
@@ -1354,7 +756,8 @@ float DenialAttractToOne(float x) {
 // DenialDirectSlice for zero-offscreen Stagecraft rendering. Fails fast with a
 // short reason string on any unsupported op, attribute, or overlapping
 // translucent saveLayer so the caller falls back cleanly to Impeller.
-class DenialDirectSliceCapture final : public virtual DlOpReceiver {
+class DenialDirectSliceCapture final : public DenialRejectDrawsReceiver,
+                                       private IgnoreAttributeDispatchHelper {
  public:
   using DirectSlice = EmbedderExternalViewEmbedder::DenialDirectSlice;
 
@@ -1384,9 +787,6 @@ class DenialDirectSliceCapture final : public virtual DlOpReceiver {
   void setDrawStyle(DlDrawStyle style) override { paint_.style = style; }
   void setColor(DlColor color) override { paint_.color = color; }
   void setStrokeWidth(DlScalar width) override { paint_.stroke_width = width; }
-  void setStrokeMiter(DlScalar) override {}
-  void setStrokeCap(DlStrokeCap cap) override { paint_.stroke_cap = cap; }
-  void setStrokeJoin(DlStrokeJoin join) override { paint_.stroke_join = join; }
   void setColorSource(const DlColorSource* source) override {
     paint_.linear_grad = nullptr;
     paint_.other_color_source = false;
@@ -1492,12 +892,6 @@ class DenialDirectSliceCapture final : public virtual DlOpReceiver {
   }
 
   // Transforms ---------------------------------------------------------------
-  void translate(DlScalar tx, DlScalar ty) override {
-    state_.matrix = state_.matrix * DlMatrix::MakeTranslation({tx, ty, 0});
-  }
-  void scale(DlScalar sx, DlScalar sy) override {
-    state_.matrix = state_.matrix * DlMatrix::MakeScale({sx, sy, 1});
-  }
   void rotate(DlScalar degrees) override {
     if (std::fmod(std::abs(degrees), 360.0f) > 1e-4f) {
       state_.non_axis_transform = true;
@@ -1508,25 +902,6 @@ class DenialDirectSliceCapture final : public virtual DlOpReceiver {
       state_.non_axis_transform = true;
     }
   }
-  // clang-format off
-  void transform2DAffine(DlScalar mxx, DlScalar mxy, DlScalar mxt,
-                         DlScalar myx, DlScalar myy, DlScalar myt) override {
-    state_.matrix = state_.matrix * DlMatrix::MakeRow(mxx, mxy, 0, mxt,
-                                                      myx, myy, 0, myt,
-                                                      0, 0, 1, 0,
-                                                      0, 0, 0, 1);
-  }
-  void transformFullPerspective(
-      DlScalar mxx, DlScalar mxy, DlScalar mxz, DlScalar mxt,
-      DlScalar myx, DlScalar myy, DlScalar myz, DlScalar myt,
-      DlScalar mzx, DlScalar mzy, DlScalar mzz, DlScalar mzt,
-      DlScalar mwx, DlScalar mwy, DlScalar mwz, DlScalar mwt) override {
-    state_.matrix = state_.matrix * DlMatrix::MakeRow(mxx, mxy, mxz, mxt,
-                                                      myx, myy, myz, myt,
-                                                      mzx, mzy, mzz, mzt,
-                                                      mwx, mwy, mwz, mwt);
-  }
-  // clang-format on
   void transformReset() override {
     state_.matrix = DlMatrix();
     state_.non_axis_transform = false;
@@ -1534,14 +909,7 @@ class DenialDirectSliceCapture final : public virtual DlOpReceiver {
 
   // Clips --------------------------------------------------------------------
   void clipRect(const DlRect& rect, DlClipOp clip_op, bool is_aa) override {
-    if (failed_ || state_.clipped_out) {
-      return;
-    }
-    if (clip_op != DlClipOp::kIntersect) {
-      Fail("clip-diff");
-      return;
-    }
-    if (!CheckAxisScale("clipRect-xform")) {
+    if (!PrepareClip(clip_op, "clipRect-xform")) {
       return;
     }
     const DlRect mapped = MapRect(rect);
@@ -1563,14 +931,7 @@ class DenialDirectSliceCapture final : public virtual DlOpReceiver {
   }
 
   void clipOval(const DlRect& bounds, DlClipOp clip_op, bool is_aa) override {
-    if (failed_ || state_.clipped_out) {
-      return;
-    }
-    if (clip_op != DlClipOp::kIntersect) {
-      Fail("clip-diff");
-      return;
-    }
-    if (!CheckAxisScale("clipOval-xform")) {
+    if (!PrepareClip(clip_op, "clipOval-xform")) {
       return;
     }
     const DlRect mapped = MapRect(bounds);
@@ -1590,14 +951,7 @@ class DenialDirectSliceCapture final : public virtual DlOpReceiver {
   void clipRoundRect(const DlRoundRect& rrect,
                      DlClipOp clip_op,
                      bool is_aa) override {
-    if (failed_ || state_.clipped_out) {
-      return;
-    }
-    if (clip_op != DlClipOp::kIntersect) {
-      Fail("clip-diff");
-      return;
-    }
-    if (!CheckAxisScale("clipRRect-xform")) {
+    if (!PrepareClip(clip_op, "clipRRect-xform")) {
       return;
     }
     const DlRect mapped = MapRect(rrect.GetBounds());
@@ -1628,14 +982,11 @@ class DenialDirectSliceCapture final : public virtual DlOpReceiver {
   void clipRoundSuperellipse(const DlRoundSuperellipse& rse,
                              DlClipOp clip_op,
                              bool is_aa) override {
-    if (failed_ || state_.clipped_out) {
+    if (!PrepareClip(clip_op, "clipRSE-xform")) {
       return;
     }
-    if (clip_op != DlClipOp::kIntersect) {
-      Fail("clip-diff");
-      return;
-    }
-    if (!CheckAxisScale("clipRSE-xform")) {
+    if (rse.IsRect()) {
+      clipRect(rse.GetBounds(), clip_op, is_aa);
       return;
     }
     const impeller::RoundSuperellipsePathSource source(rse);
@@ -1643,14 +994,12 @@ class DenialDirectSliceCapture final : public virtual DlOpReceiver {
   }
 
   void clipPath(const DlPath& path, DlClipOp clip_op, bool is_aa) override {
-    if (failed_ || state_.clipped_out) {
+    if (!PrepareClip(clip_op, "clipPath-xform")) {
       return;
     }
-    if (clip_op != DlClipOp::kIntersect) {
-      Fail("clip-diff");
-      return;
-    }
-    if (!CheckAxisScale("clipPath-xform")) {
+    DlRect rect;
+    if (path.IsRect(&rect)) {
+      clipRect(rect, clip_op, is_aa);
       return;
     }
     EmitPathClip(path, path.GetBounds());
@@ -1661,7 +1010,7 @@ class DenialDirectSliceCapture final : public virtual DlOpReceiver {
     if (failed_ || state_.clipped_out) {
       return;
     }
-    if (!CheckAxisScale("drawRect-xform") || !CheckBasePaint("drawRect")) {
+    if (!CheckAxisScale("drawRect-xform") || !CheckBasePaint()) {
       return;
     }
     if (paint_.style == DlDrawStyle::kStroke || paint_.has_blur_mask ||
@@ -1673,29 +1022,15 @@ class DenialDirectSliceCapture final : public virtual DlOpReceiver {
     if (mapped.IsEmpty()) {
       return;
     }
-    if (!RecordGroupRect(mapped)) {
-      return;
-    }
-    const auto [clip_first, clip_count] = EmitClips();
     DenialFlutterDirectShape s = {};
-    s.kind = 0;
-    s.aa = paint_.aa ? 1u : 0u;
-    s.clip_first = clip_first;
-    s.clip_count = clip_count;
-    s.rect[0] = mapped.GetLeft();
-    s.rect[1] = mapped.GetTop();
-    s.rect[2] = mapped.GetRight();
-    s.rect[3] = mapped.GetBottom();
-    FillColor(s.rgba, paint_.color);
-    s.opacity = state_.opacity;
-    PushShape(s);
+    EmitShape(s, /*kind=*/0, mapped, mapped, paint_.aa);
   }
 
   void drawRoundRect(const DlRoundRect& rrect) override {
     if (failed_ || state_.clipped_out) {
       return;
     }
-    if (!CheckAxisScale("drawRRect-xform") || !CheckBasePaint("drawRRect")) {
+    if (!CheckAxisScale("drawRRect-xform") || !CheckBasePaint()) {
       return;
     }
     const DlRect mapped = MapRect(rrect.GetBounds());
@@ -1733,85 +1068,43 @@ class DenialDirectSliceCapture final : public virtual DlOpReceiver {
         return;
       }
       const float pad = std::ceil(sigma * 3.0f) + 1.0f;
-      if (!RecordGroupRect(mapped.Expand(pad))) {
-        return;
-      }
-      const auto [clip_first, clip_count] = EmitClips();
       DenialFlutterDirectShape s = {};
-      s.kind = 4;
-      s.aa = 1u;
-      s.clip_first = clip_first;
-      s.clip_count = clip_count;
-      s.rect[0] = mapped.GetLeft();
-      s.rect[1] = mapped.GetTop();
-      s.rect[2] = mapped.GetRight();
-      s.rect[3] = mapped.GetBottom();
       for (int i = 0; i < 8; ++i) {
         s.radii[i] = 0.5f * (rmin + rmax);
       }
-      FillColor(s.rgba, paint_.color);
       s.blur_sigma = sigma;
-      s.opacity = state_.opacity;
-      PushShape(s);
+      EmitShape(s, /*kind=*/4, mapped, mapped.Expand(pad), /*aa=*/true);
       return;
     }
 
+    if (paint_.style == DlDrawStyle::kStroke && paint_.linear_grad != nullptr) {
+      Fail("rrect-stroke-grad");
+      return;
+    }
     float stroke_w = 0.0f;
-    if (paint_.style == DlDrawStyle::kStroke) {
-      if (paint_.linear_grad != nullptr) {
-        Fail("rrect-stroke-grad");
-        return;
-      }
-      if (paint_.stroke_width <= 0.0f) {
-        Fail("rrect-hairline");
-        return;
-      }
-      if (std::abs(sx - sy) > 1e-3f) {
-        Fail("rrect-stroke-aniso");
-        return;
-      }
-      stroke_w = paint_.stroke_width * sx;
-    } else if (paint_.style != DlDrawStyle::kFill) {
-      Fail("rrect-style");
+    if (!ResolveStrokeWidth(stroke_w, "rrect-hairline", "rrect-stroke-aniso",
+                            "rrect-style")) {
       return;
     }
 
-    const DlRect group_rect =
-        stroke_w > 0.0f ? mapped.Expand(0.5f * stroke_w + 1.0f) : mapped;
-    if (!RecordGroupRect(group_rect)) {
-      return;
-    }
-    const auto [clip_first, clip_count] = EmitClips();
     DenialFlutterDirectShape s = {};
-    s.kind = 1;
-    s.aa = paint_.aa ? 1u : 0u;
-    s.clip_first = clip_first;
-    s.clip_count = clip_count;
-    s.rect[0] = mapped.GetLeft();
-    s.rect[1] = mapped.GetTop();
-    s.rect[2] = mapped.GetRight();
-    s.rect[3] = mapped.GetBottom();
     std::memcpy(s.radii, radii, sizeof(radii));
     s.stroke_width = stroke_w;
-    s.opacity = state_.opacity;
-    if (paint_.linear_grad != nullptr) {
-      if (!EmitLinearGradient(paint_.linear_grad, s)) {
-        return;
-      }
-    } else {
-      FillColor(s.rgba, paint_.color);
+    if (paint_.linear_grad != nullptr &&
+        !EmitLinearGradient(paint_.linear_grad, s)) {
+      return;
     }
-    PushShape(s);
+    const DlRect group_rect =
+        stroke_w > 0.0f ? mapped.Expand(0.5f * stroke_w + 1.0f) : mapped;
+    EmitShape(s, /*kind=*/1, mapped, group_rect, paint_.aa,
+              /*fill_color=*/paint_.linear_grad == nullptr);
   }
 
   void drawCircle(const DlPoint& center, DlScalar radius) override {
-    if (failed_ || state_.clipped_out) {
+    if (failed_ || state_.clipped_out || radius <= 0.0f) {
       return;
     }
-    if (radius <= 0.0f) {
-      return;
-    }
-    if (!CheckAxisScale("drawCircle-xform") || !CheckBasePaint("drawCircle")) {
+    if (!CheckAxisScale("drawCircle-xform") || !CheckBasePaint()) {
       return;
     }
     const float sx = state_.matrix.m[0];
@@ -1826,14 +1119,8 @@ class DenialDirectSliceCapture final : public virtual DlOpReceiver {
       return;
     }
     float stroke_w = 0.0f;
-    if (paint_.style == DlDrawStyle::kStroke) {
-      if (paint_.stroke_width <= 0.0f) {
-        Fail("circle-hairline");
-        return;
-      }
-      stroke_w = paint_.stroke_width * sx;
-    } else if (paint_.style != DlDrawStyle::kFill) {
-      Fail("circle-style");
+    if (!ResolveStrokeWidth(stroke_w, "circle-hairline", "circle-stroke-aniso",
+                            "circle-style")) {
       return;
     }
     const DlPoint c = state_.matrix * center;
@@ -1841,30 +1128,16 @@ class DenialDirectSliceCapture final : public virtual DlOpReceiver {
     const DlRect mapped = DlRect::MakeLTRB(c.x - r, c.y - r, c.x + r, c.y + r);
     const DlRect group_rect =
         stroke_w > 0.0f ? mapped.Expand(0.5f * stroke_w + 1.0f) : mapped;
-    if (!RecordGroupRect(group_rect)) {
-      return;
-    }
-    const auto [clip_first, clip_count] = EmitClips();
     DenialFlutterDirectShape s = {};
-    s.kind = 2;
-    s.aa = paint_.aa ? 1u : 0u;
-    s.clip_first = clip_first;
-    s.clip_count = clip_count;
-    s.rect[0] = mapped.GetLeft();
-    s.rect[1] = mapped.GetTop();
-    s.rect[2] = mapped.GetRight();
-    s.rect[3] = mapped.GetBottom();
-    FillColor(s.rgba, paint_.color);
     s.stroke_width = stroke_w;
-    s.opacity = state_.opacity;
-    PushShape(s);
+    EmitShape(s, /*kind=*/2, mapped, group_rect, paint_.aa);
   }
 
   void drawOval(const DlRect& bounds) override {
     if (failed_ || state_.clipped_out) {
       return;
     }
-    if (!CheckAxisScale("drawOval-xform") || !CheckBasePaint("drawOval")) {
+    if (!CheckAxisScale("drawOval-xform") || !CheckBasePaint()) {
       return;
     }
     if (paint_.has_blur_mask || paint_.linear_grad != nullptr) {
@@ -1875,110 +1148,33 @@ class DenialDirectSliceCapture final : public virtual DlOpReceiver {
     if (mapped.IsEmpty()) {
       return;
     }
-    const float sx = state_.matrix.m[0];
-    const float sy = state_.matrix.m[5];
     float stroke_w = 0.0f;
-    if (paint_.style == DlDrawStyle::kStroke) {
-      if (paint_.stroke_width <= 0.0f) {
-        Fail("oval-hairline");
-        return;
-      }
-      if (std::abs(sx - sy) > 1e-3f) {
-        Fail("oval-stroke-aniso");
-        return;
-      }
-      stroke_w = paint_.stroke_width * sx;
-    } else if (paint_.style != DlDrawStyle::kFill) {
-      Fail("oval-style");
+    if (!ResolveStrokeWidth(stroke_w, "oval-hairline", "oval-stroke-aniso",
+                            "oval-style")) {
       return;
     }
     const DlRect group_rect =
         stroke_w > 0.0f ? mapped.Expand(0.5f * stroke_w + 1.0f) : mapped;
-    if (!RecordGroupRect(group_rect)) {
-      return;
-    }
-    const auto [clip_first, clip_count] = EmitClips();
     DenialFlutterDirectShape s = {};
-    s.kind = 3;
-    s.aa = paint_.aa ? 1u : 0u;
-    s.clip_first = clip_first;
-    s.clip_count = clip_count;
-    s.rect[0] = mapped.GetLeft();
-    s.rect[1] = mapped.GetTop();
-    s.rect[2] = mapped.GetRight();
-    s.rect[3] = mapped.GetBottom();
-    FillColor(s.rgba, paint_.color);
     s.stroke_width = stroke_w;
-    s.opacity = state_.opacity;
-    PushShape(s);
-  }
-
-  static bool EdgesFormAxisAlignedRect(
-      const std::vector<std::array<float, 4>>& edges,
-      uint32_t first,
-      uint32_t count,
-      const DlRect& bounds) {
-    if (count < 4 || bounds.IsEmpty()) {
-      return false;
-    }
-    const float l = bounds.GetLeft();
-    const float t = bounds.GetTop();
-    const float r = bounds.GetRight();
-    const float b = bounds.GetBottom();
-    const float w = r - l;
-    const float h = b - t;
-    if (w <= 0.0f || h <= 0.0f) {
-      return false;
-    }
-    float top_len = 0.0f;
-    float bot_len = 0.0f;
-    float left_len = 0.0f;
-    float right_len = 0.0f;
-    constexpr float kEps = 1e-2f;
-    for (uint32_t i = first; i < first + count; ++i) {
-      const auto& e = edges[i];
-      const float dx = std::abs(e[2] - e[0]);
-      const float dy = std::abs(e[3] - e[1]);
-      if (dy <= 1e-3f && dx > 0.0f) {
-        if (std::min(e[0], e[2]) < l - kEps || std::max(e[0], e[2]) > r + kEps) {
-          return false;
-        }
-        if (std::abs(e[1] - t) <= kEps) {
-          top_len += dx;
-        } else if (std::abs(e[1] - b) <= kEps) {
-          bot_len += dx;
-        } else {
-          return false;
-        }
-      } else if (dx <= 1e-3f && dy > 0.0f) {
-        if (std::min(e[1], e[3]) < t - kEps || std::max(e[1], e[3]) > b + kEps) {
-          return false;
-        }
-        if (std::abs(e[0] - l) <= kEps) {
-          left_len += dy;
-        } else if (std::abs(e[0] - r) <= kEps) {
-          right_len += dy;
-        } else {
-          return false;
-        }
-      } else {
-        return false;
-      }
-    }
-    return std::abs(top_len - w) <= 0.5f && std::abs(bot_len - w) <= 0.5f &&
-           std::abs(left_len - h) <= 0.5f && std::abs(right_len - h) <= 0.5f;
+    EmitShape(s, /*kind=*/3, mapped, group_rect, paint_.aa);
   }
 
   void drawPath(const DlPath& path) override {
     if (failed_ || state_.clipped_out) {
       return;
     }
-    if (!CheckAxisScale("drawPath-xform") || !CheckBasePaint("drawPath")) {
+    if (!CheckAxisScale("drawPath-xform") || !CheckBasePaint()) {
       return;
     }
     if (paint_.style != DlDrawStyle::kFill || paint_.has_blur_mask ||
         paint_.linear_grad != nullptr) {
       Fail("drawPath-attr");
+      return;
+    }
+    DlRect rect;
+    if (path.IsRect(&rect)) {
+      drawRect(rect);
       return;
     }
     const DlRect mapped = MapRect(path.GetBounds());
@@ -1994,49 +1190,15 @@ class DenialDirectSliceCapture final : public virtual DlOpReceiver {
     if (edge_count == 0) {
       return;
     }
-    if (EdgesFormAxisAlignedRect(out_.edges, edge_first, edge_count, mapped)) {
-      out_.edges.resize(edge_first);
-      if (!RecordGroupRect(mapped)) {
-        return;
-      }
-      const auto [clip_first, clip_count] = EmitClips();
-      DenialFlutterDirectShape s = {};
-      s.kind = 0;
-      s.aa = paint_.aa ? 1u : 0u;
-      s.clip_first = clip_first;
-      s.clip_count = clip_count;
-      s.rect[0] = mapped.GetLeft();
-      s.rect[1] = mapped.GetTop();
-      s.rect[2] = mapped.GetRight();
-      s.rect[3] = mapped.GetBottom();
-      FillColor(s.rgba, paint_.color);
-      s.opacity = state_.opacity;
-      PushShape(s);
-      return;
-    }
     if (edge_count > 512) {
       Fail("drawPath-edges");
       return;
     }
-    if (!RecordGroupRect(mapped)) {
-      return;
-    }
-    const auto [clip_first, clip_count] = EmitClips();
     DenialFlutterDirectShape s = {};
-    s.kind = 5;
-    s.aa = paint_.aa ? 1u : 0u;
     s.even_odd = path.GetFillType() == DlPathFillType::kOdd ? 1u : 0u;
-    s.clip_first = clip_first;
-    s.clip_count = clip_count;
     s.edge_first = edge_first;
     s.edge_count = edge_count;
-    s.rect[0] = mapped.GetLeft();
-    s.rect[1] = mapped.GetTop();
-    s.rect[2] = mapped.GetRight();
-    s.rect[3] = mapped.GetBottom();
-    FillColor(s.rgba, paint_.color);
-    s.opacity = state_.opacity;
-    PushShape(s);
+    EmitShape(s, /*kind=*/5, mapped, mapped, paint_.aa);
   }
 
   void drawImage(const sk_sp<DlImage> image,
@@ -2127,7 +1289,7 @@ class DenialDirectSliceCapture final : public virtual DlOpReceiver {
     if (failed_ || state_.clipped_out || !text) {
       return;
     }
-    if (!CheckAxisScale("drawText-xform") || !CheckBasePaint("drawText")) {
+    if (!CheckAxisScale("drawText-xform") || !CheckBasePaint()) {
       return;
     }
     if (paint_.style != DlDrawStyle::kFill || paint_.linear_grad != nullptr) {
@@ -2206,65 +1368,15 @@ class DenialDirectSliceCapture final : public virtual DlOpReceiver {
     restore();
   }
 
-  // Unsupported ops: fail cleanly so Impeller renders the slice --------------
-  void drawColor(DlColor, DlBlendMode) override { Fail("drawColor"); }
-  void drawPaint() override { Fail("drawPaint"); }
-  void drawLine(const DlPoint&, const DlPoint&) override { Fail("drawLine"); }
-  void drawDashedLine(const DlPoint&,
-                      const DlPoint&,
-                      DlScalar,
-                      DlScalar) override {
-    Fail("drawDashedLine");
-  }
-  void drawRoundSuperellipse(const DlRoundSuperellipse&) override {
-    Fail("drawRSE");
-  }
-  void drawDiffRoundRect(const DlRoundRect&, const DlRoundRect&) override {
-    Fail("drawDiffRRect");
-  }
-  void drawArc(const DlRect&, DlScalar, DlScalar, bool) override {
-    Fail("drawArc");
-  }
-  void drawImageNine(const sk_sp<DlImage>,
-                     const DlIRect&,
-                     const DlRect&,
-                     DlFilterMode,
-                     bool) override {
-    Fail("drawImageNine");
-  }
-  void drawAtlas(const sk_sp<DlImage>,
-                 const DlRSTransform[],
-                 const DlRect[],
-                 const DlColor[],
-                 int,
-                 DlBlendMode,
-                 DlImageSampling,
-                 const DlRect*,
-                 bool) override {
-    Fail("drawAtlas");
-  }
-  void drawPoints(DlPointMode, uint32_t, const DlPoint[]) override {
-    Fail("drawPoints");
-  }
-  void drawVertices(const std::shared_ptr<DlVertices>&, DlBlendMode) override {
-    Fail("drawVertices");
-  }
-  void drawShadow(const DlPath&,
-                  const DlColor,
-                  const DlScalar,
-                  bool,
-                  DlScalar) override {
-    Fail("drawShadow");
-  }
-
  private:
+  void OnUnsupportedDraw(const char* op) override { Fail(op); }
+  DlMatrix& CurrentMatrix() override { return state_.matrix; }
+
   struct PaintState {
     bool aa = false;
     DlDrawStyle style = DlDrawStyle::kFill;
     DlColor color = DlColor::kBlack();
     DlScalar stroke_width = 0.0f;
-    DlStrokeCap stroke_cap = DlStrokeCap::kButt;
-    DlStrokeJoin stroke_join = DlStrokeJoin::kMiter;
     DlBlendMode blend = DlBlendMode::kSrcOver;
     const DlLinearGradientColorSource* linear_grad = nullptr;
     bool other_color_source = false;
@@ -2320,7 +1432,69 @@ class DenialDirectSliceCapture final : public virtual DlOpReceiver {
     return true;
   }
 
-  bool CheckBasePaint(const char* op) {
+  bool PrepareClip(DlClipOp clip_op, const char* xform_reason) {
+    if (failed_ || state_.clipped_out) {
+      return false;
+    }
+    if (clip_op != DlClipOp::kIntersect) {
+      Fail("clip-diff");
+      return false;
+    }
+    return CheckAxisScale(xform_reason);
+  }
+
+  bool ResolveStrokeWidth(float& stroke_w,
+                          const char* hairline_reason,
+                          const char* aniso_reason,
+                          const char* style_reason) {
+    stroke_w = 0.0f;
+    if (paint_.style == DlDrawStyle::kFill) {
+      return true;
+    }
+    if (paint_.style != DlDrawStyle::kStroke) {
+      Fail(style_reason);
+      return false;
+    }
+    if (paint_.stroke_width <= 0.0f) {
+      Fail(hairline_reason);
+      return false;
+    }
+    const float sx = state_.matrix.m[0];
+    const float sy = state_.matrix.m[5];
+    if (std::abs(sx - sy) > 1e-3f) {
+      Fail(aniso_reason);
+      return false;
+    }
+    stroke_w = paint_.stroke_width * sx;
+    return true;
+  }
+
+  void EmitShape(DenialFlutterDirectShape& s,
+                 uint32_t kind,
+                 const DlRect& mapped,
+                 const DlRect& group_rect,
+                 bool aa,
+                 bool fill_color = true) {
+    if (!RecordGroupRect(group_rect)) {
+      return;
+    }
+    const auto [clip_first, clip_count] = EmitClips();
+    s.kind = kind;
+    s.aa = aa ? 1u : 0u;
+    s.clip_first = clip_first;
+    s.clip_count = clip_count;
+    s.rect[0] = mapped.GetLeft();
+    s.rect[1] = mapped.GetTop();
+    s.rect[2] = mapped.GetRight();
+    s.rect[3] = mapped.GetBottom();
+    s.opacity = state_.opacity;
+    if (fill_color) {
+      FillColor(s.rgba, paint_.color);
+    }
+    PushShape(s);
+  }
+
+  bool CheckBasePaint() {
     if (paint_.blend != DlBlendMode::kSrcOver) {
       Fail("blend-mode");
       return false;
@@ -2415,20 +1589,6 @@ class DenialDirectSliceCapture final : public virtual DlOpReceiver {
         static_cast<uint32_t>(out_.edges.size()) - edge_first;
     if (edge_count == 0) {
       state_.clipped_out = true;
-      return;
-    }
-    if (EdgesFormAxisAlignedRect(out_.edges, edge_first, edge_count, mapped)) {
-      out_.edges.resize(edge_first);
-      if (mapped.Contains(slice_bounds_)) {
-        return;
-      }
-      DenialFlutterDirectClip c = {};
-      c.kind = 0;
-      c.rect[0] = mapped.GetLeft();
-      c.rect[1] = mapped.GetTop();
-      c.rect[2] = mapped.GetRight();
-      c.rect[3] = mapped.GetBottom();
-      state_.clips.push_back(c);
       return;
     }
     if (edge_count > 256) {
@@ -2771,6 +1931,87 @@ bool DenialTryCaptureDirectSlice(
   return true;
 }
 
+// Shifts a captured direct slice in place when its retained picture group is
+// identical and only translated in 2D without touching an outer clip edge,
+// avoiding DisplayList re-dispatch, path tessellation, and glyph lookups.
+bool DenialTryShiftDirectSlice(
+    EmbedderExternalViewEmbedder::DenialSlice& slot,
+    const DlIRect& bounds,
+    const DlMatrix& surface_transform,
+    const DlMatrix& picture_matrix,
+    DlScalar picture_opacity,
+    const std::optional<DlRect>& picture_clip) {
+  if (!slot.direct.has_value() || slot.transformation != surface_transform ||
+      slot.picture_opacity != picture_opacity ||
+      !surface_transform.IsTranslationScaleOnly()) {
+    return false;
+  }
+  for (int k = 0; k < 16; ++k) {
+    if (k == 12 || k == 13) {
+      continue;
+    }
+    if (std::abs(slot.picture_matrix.m[k] - picture_matrix.m[k]) > 1e-5f) {
+      return false;
+    }
+  }
+  const float sx = surface_transform.m[0];
+  const float sy = surface_transform.m[5];
+  const float dx = (picture_matrix.m[12] - slot.picture_matrix.m[12]) * sx;
+  const float dy = (picture_matrix.m[13] - slot.picture_matrix.m[13]) * sy;
+  if (picture_clip.has_value()) {
+    const DlRect clip_t =
+        picture_clip->TransformAndClipBounds(surface_transform);
+    if (!clip_t.Contains(DlRect::Make(slot.bounds)) ||
+        !clip_t.Contains(DlRect::Make(bounds))) {
+      return false;
+    }
+  }
+  if (std::abs((static_cast<float>(slot.bounds.GetLeft()) + dx) -
+               static_cast<float>(bounds.GetLeft())) > 1.5f ||
+      std::abs((static_cast<float>(slot.bounds.GetTop()) + dy) -
+               static_cast<float>(bounds.GetTop())) > 1.5f ||
+      std::abs((static_cast<float>(slot.bounds.GetRight()) + dx) -
+               static_cast<float>(bounds.GetRight())) > 1.5f ||
+      std::abs((static_cast<float>(slot.bounds.GetBottom()) + dy) -
+               static_cast<float>(bounds.GetBottom())) > 1.5f) {
+    return false;
+  }
+  if (dx != 0.0f || dy != 0.0f) {
+    auto& d = *slot.direct;
+    for (auto& s : d.shapes) {
+      s.rect[0] += dx;
+      s.rect[1] += dy;
+      s.rect[2] += dx;
+      s.rect[3] += dy;
+      if (s.grad_count > 0) {
+        s.grad_pts[0] += dx;
+        s.grad_pts[1] += dy;
+        s.grad_pts[2] += dx;
+        s.grad_pts[3] += dy;
+      }
+    }
+    for (auto& q : d.tex_quads) {
+      q.dst[0] += dx;
+      q.dst[1] += dy;
+      q.dst[2] += dx;
+      q.dst[3] += dy;
+    }
+    for (auto& c : d.clips) {
+      c.rect[0] += dx;
+      c.rect[1] += dy;
+      c.rect[2] += dx;
+      c.rect[3] += dy;
+    }
+    for (auto& e : d.edges) {
+      e[0] += dx;
+      e[1] += dy;
+      e[2] += dx;
+      e[3] += dy;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 #endif  // IMPELLER_SUPPORTS_RENDERING && SHELL_ENABLE_VULKAN
 
@@ -2845,12 +2086,7 @@ void EmbedderExternalViewEmbedder::Reset() {
   denial_cuts_.clear();
   denial_next_cut_ = 0;
   denial_preroll_open_materials_ = 0;
-  denial_slice_has_large_backdrop_ = false;
-  denial_slice_split_ = false;
-  denial_slice_splits_ = 0;
-  denial_last_large_after_cut_ = nullptr;
-  denial_last_large_depth_ = 0;
-  denial_last_large_full_frame_ = false;
+  denial_slice_split_.Reset();
   denial_output_mode_ = DenialOutputMode::kDirect;
   denial_frame_tree_ = nullptr;
 }
@@ -3719,7 +2955,7 @@ constexpr size_t kDenialGroupMaxItems = 64;
 // build moves or scales the entire group rigidly, the group is rasterized once
 // into anchor-picture space and blitted via DenialPlace without re-rasterizing
 // any child picture.
-class DenialGroupCapture final : public virtual DlOpReceiver,
+class DenialGroupCapture final : public DenialRejectDrawsReceiver,
                                  private IgnoreAttributeDispatchHelper {
  public:
   using BakedClip = EmbedderExternalViewEmbedder::DenialBakedClip;
@@ -3767,35 +3003,10 @@ class DenialGroupCapture final : public virtual DlOpReceiver,
       stack_.pop_back();
     }
   }
-  void translate(DlScalar tx, DlScalar ty) override {
-    state_.matrix = state_.matrix * DlMatrix::MakeTranslation({tx, ty, 0});
-  }
-  void scale(DlScalar sx, DlScalar sy) override {
-    state_.matrix = state_.matrix * DlMatrix::MakeScale({sx, sy, 1});
-  }
   void rotate(DlScalar degrees) override { state_.invalid_transform = true; }
   void skew(DlScalar sx, DlScalar sy) override {
     state_.invalid_transform = true;
   }
-  // clang-format off
-  void transform2DAffine(DlScalar mxx, DlScalar mxy, DlScalar mxt,
-                         DlScalar myx, DlScalar myy, DlScalar myt) override {
-    state_.matrix = state_.matrix * DlMatrix::MakeRow(mxx, mxy, 0, mxt,
-                                                      myx, myy, 0, myt,
-                                                      0, 0, 1, 0,
-                                                      0, 0, 0, 1);
-  }
-  void transformFullPerspective(
-      DlScalar mxx, DlScalar mxy, DlScalar mxz, DlScalar mxt,
-      DlScalar myx, DlScalar myy, DlScalar myz, DlScalar myt,
-      DlScalar mzx, DlScalar mzy, DlScalar mzz, DlScalar mzt,
-      DlScalar mwx, DlScalar mwy, DlScalar mwz, DlScalar mwt) override {
-    state_.matrix = state_.matrix * DlMatrix::MakeRow(mxx, mxy, mxz, mxt,
-                                                      myx, myy, myz, myt,
-                                                      mzx, mzy, mzz, mzt,
-                                                      mwx, mwy, mwz, mwt);
-  }
-  // clang-format on
   void transformReset() override {
     state_.matrix = DlMatrix();
     state_.invalid_transform = false;
@@ -3832,73 +3043,6 @@ class DenialGroupCapture final : public virtual DlOpReceiver,
   }
   void clipPath(const DlPath& path, DlClipOp clip_op, bool is_aa) override {
     state_.invalid_clip = true;
-  }
-
-  // Reject any direct primitive draw so captured items are always exhaustive.
-  void drawColor(DlColor, DlBlendMode) override { Fail(); }
-  void drawPaint() override { Fail(); }
-  void drawLine(const DlPoint&, const DlPoint&) override { Fail(); }
-  void drawDashedLine(const DlPoint&,
-                      const DlPoint&,
-                      DlScalar,
-                      DlScalar) override {
-    Fail();
-  }
-  void drawRect(const DlRect&) override { Fail(); }
-  void drawOval(const DlRect&) override { Fail(); }
-  void drawCircle(const DlPoint&, DlScalar) override { Fail(); }
-  void drawRoundRect(const DlRoundRect&) override { Fail(); }
-  void drawDiffRoundRect(const DlRoundRect&, const DlRoundRect&) override {
-    Fail();
-  }
-  void drawRoundSuperellipse(const DlRoundSuperellipse&) override { Fail(); }
-  void drawPath(const DlPath&) override { Fail(); }
-  void drawArc(const DlRect&, DlScalar, DlScalar, bool) override { Fail(); }
-  void drawPoints(DlPointMode, uint32_t, const DlPoint[]) override { Fail(); }
-  void drawVertices(const std::shared_ptr<DlVertices>&, DlBlendMode) override {
-    Fail();
-  }
-  void drawImage(const sk_sp<DlImage>,
-                 const DlPoint&,
-                 DlImageSampling,
-                 bool) override {
-    Fail();
-  }
-  void drawImageRect(const sk_sp<DlImage>,
-                     const DlRect&,
-                     const DlRect&,
-                     DlImageSampling,
-                     bool,
-                     DlSrcRectConstraint) override {
-    Fail();
-  }
-  void drawImageNine(const sk_sp<DlImage>,
-                     const DlIRect&,
-                     const DlRect&,
-                     DlFilterMode,
-                     bool) override {
-    Fail();
-  }
-  void drawAtlas(const sk_sp<DlImage>,
-                 const DlRSTransform[],
-                 const DlRect[],
-                 const DlColor[],
-                 int,
-                 DlBlendMode,
-                 DlImageSampling,
-                 const DlRect*,
-                 bool) override {
-    Fail();
-  }
-  void drawText(const std::shared_ptr<DlText>&, DlScalar, DlScalar) override {
-    Fail();
-  }
-  void drawShadow(const DlPath&,
-                  const DlColor,
-                  const DlScalar,
-                  bool,
-                  DlScalar) override {
-    Fail();
   }
 
   void drawDisplayList(const sk_sp<DisplayList> display_list,
@@ -4032,6 +3176,8 @@ class DenialGroupCapture final : public virtual DlOpReceiver,
     state_.baked.push_back(baked_clip);
   }
   void Fail() { failed_ = true; }
+  void OnUnsupportedDraw(const char*) override { Fail(); }
+  DlMatrix& CurrentMatrix() override { return state_.matrix; }
 
   State state_;
   std::vector<State> stack_;
@@ -4050,25 +3196,25 @@ class DenialGroupCapture final : public virtual DlOpReceiver,
 // PIN scrims) can be composed from a tiny 64x64 opaque RGB tile multiplied by
 // opacity instead of allocating and clearing a full-screen render target on
 // every alpha tick.
-class DenialSolidCapture final : public virtual DlOpReceiver,
+class DenialSolidCapture final : public DenialRejectDrawsReceiver,
                                  private IgnoreAttributeDispatchHelper {
  public:
-  void setDrawStyle(DlDrawStyle style) override { style_ = style; }
-  void setColor(DlColor color) override { color_ = color; }
-  void setBlendMode(DlBlendMode mode) override { blend_ = mode; }
+  void setDrawStyle(DlDrawStyle style) override { paint_.style = style; }
+  void setColor(DlColor color) override { paint_.color = color; }
+  void setBlendMode(DlBlendMode mode) override { paint_.blend = mode; }
   void setColorSource(const DlColorSource* source) override {
-    color_source_ = source != nullptr;
+    paint_.color_source = source != nullptr;
   }
   void setColorFilter(const DlColorFilter* filter) override {
-    color_filter_ = filter != nullptr;
+    paint_.color_filter = filter != nullptr;
   }
   void setMaskFilter(const DlMaskFilter* filter) override {
-    mask_filter_ = filter != nullptr;
+    paint_.mask_filter = filter != nullptr;
   }
   void setImageFilter(const DlImageFilter* filter) override {
-    image_filter_ = filter != nullptr;
+    paint_.image_filter = filter != nullptr;
   }
-  void setInvertColors(bool invert) override { invert_ = invert; }
+  void setInvertColors(bool invert) override { paint_.invert = invert; }
 
   void save() override { stack_.push_back(state_); }
   void saveLayer(const DlRect& bounds,
@@ -4081,12 +3227,12 @@ class DenialSolidCapture final : public virtual DlOpReceiver,
       return;
     }
     if (options.renders_with_attributes()) {
-      if (blend_ != DlBlendMode::kSrcOver || color_filter_ || image_filter_ ||
-          invert_) {
+      if (paint_.blend != DlBlendMode::kSrcOver || paint_.color_filter ||
+          paint_.image_filter || paint_.invert) {
         failed_ = true;
         return;
       }
-      state_.opacity *= color_.getAlphaF();
+      state_.opacity *= paint_.color.getAlphaF();
     }
     if (options.bounds_from_caller()) {
       clipRect(bounds, DlClipOp::kIntersect, false);
@@ -4098,12 +3244,6 @@ class DenialSolidCapture final : public virtual DlOpReceiver,
       stack_.pop_back();
     }
   }
-  void translate(DlScalar tx, DlScalar ty) override {
-    state_.matrix = state_.matrix * DlMatrix::MakeTranslation({tx, ty, 0});
-  }
-  void scale(DlScalar sx, DlScalar sy) override {
-    state_.matrix = state_.matrix * DlMatrix::MakeScale({sx, sy, 1});
-  }
   void rotate(DlScalar degrees) override {
     if (!found_) {
       failed_ = true;
@@ -4114,25 +3254,6 @@ class DenialSolidCapture final : public virtual DlOpReceiver,
       failed_ = true;
     }
   }
-  // clang-format off
-  void transform2DAffine(DlScalar mxx, DlScalar mxy, DlScalar mxt,
-                         DlScalar myx, DlScalar myy, DlScalar myt) override {
-    state_.matrix = state_.matrix * DlMatrix::MakeRow(mxx, mxy, 0, mxt,
-                                                      myx, myy, 0, myt,
-                                                      0, 0, 1, 0,
-                                                      0, 0, 0, 1);
-  }
-  void transformFullPerspective(
-      DlScalar mxx, DlScalar mxy, DlScalar mxz, DlScalar mxt,
-      DlScalar myx, DlScalar myy, DlScalar myz, DlScalar myt,
-      DlScalar mzx, DlScalar mzy, DlScalar mzz, DlScalar mzt,
-      DlScalar mwx, DlScalar mwy, DlScalar mwz, DlScalar mwt) override {
-    state_.matrix = state_.matrix * DlMatrix::MakeRow(mxx, mxy, mxz, mxt,
-                                                      myx, myy, myz, myt,
-                                                      mzx, mzy, mzz, mzt,
-                                                      mwx, mwy, mwz, mwt);
-  }
-  // clang-format on
   void transformReset() override { state_.matrix = DlMatrix(); }
   void clipRect(const DlRect& rect, DlClipOp clip_op, bool is_aa) override {
     // Clips pushed after the sole draw (for example while descending toward a
@@ -4185,77 +3306,6 @@ class DenialSolidCapture final : public virtual DlOpReceiver,
     }
   }
 
-  void drawColor(DlColor, DlBlendMode) override { failed_ = true; }
-  void drawPaint() override { failed_ = true; }
-  void drawLine(const DlPoint&, const DlPoint&) override { failed_ = true; }
-  void drawDashedLine(const DlPoint&,
-                      const DlPoint&,
-                      DlScalar,
-                      DlScalar) override {
-    failed_ = true;
-  }
-  void drawOval(const DlRect&) override { failed_ = true; }
-  void drawCircle(const DlPoint&, DlScalar) override { failed_ = true; }
-  void drawRoundRect(const DlRoundRect&) override { failed_ = true; }
-  void drawDiffRoundRect(const DlRoundRect&, const DlRoundRect&) override {
-    failed_ = true;
-  }
-  void drawRoundSuperellipse(const DlRoundSuperellipse&) override {
-    failed_ = true;
-  }
-  void drawPath(const DlPath&) override { failed_ = true; }
-  void drawArc(const DlRect&, DlScalar, DlScalar, bool) override {
-    failed_ = true;
-  }
-  void drawPoints(DlPointMode, uint32_t, const DlPoint[]) override {
-    failed_ = true;
-  }
-  void drawVertices(const std::shared_ptr<DlVertices>&, DlBlendMode) override {
-    failed_ = true;
-  }
-  void drawImage(const sk_sp<DlImage>,
-                 const DlPoint&,
-                 DlImageSampling,
-                 bool) override {
-    failed_ = true;
-  }
-  void drawImageRect(const sk_sp<DlImage>,
-                     const DlRect&,
-                     const DlRect&,
-                     DlImageSampling,
-                     bool,
-                     DlSrcRectConstraint) override {
-    failed_ = true;
-  }
-  void drawImageNine(const sk_sp<DlImage>,
-                     const DlIRect&,
-                     const DlRect&,
-                     DlFilterMode,
-                     bool) override {
-    failed_ = true;
-  }
-  void drawAtlas(const sk_sp<DlImage>,
-                 const DlRSTransform[],
-                 const DlRect[],
-                 const DlColor[],
-                 int,
-                 DlBlendMode,
-                 DlImageSampling,
-                 const DlRect*,
-                 bool) override {
-    failed_ = true;
-  }
-  void drawText(const std::shared_ptr<DlText>&, DlScalar, DlScalar) override {
-    failed_ = true;
-  }
-  void drawShadow(const DlPath&,
-                  const DlColor,
-                  const DlScalar,
-                  bool,
-                  DlScalar) override {
-    failed_ = true;
-  }
-
   void drawDisplayList(const sk_sp<DisplayList> display_list,
                        DlScalar opacity) override {
     if (failed_ || found_ || depth_ > 0 || !display_list ||
@@ -4264,44 +3314,23 @@ class DenialSolidCapture final : public virtual DlOpReceiver,
       failed_ = true;
       return;
     }
-    const DlDrawStyle saved_style = style_;
-    const DlColor saved_color = color_;
-    const DlBlendMode saved_blend = blend_;
-    const bool saved_cs = color_source_;
-    const bool saved_cf = color_filter_;
-    const bool saved_mf = mask_filter_;
-    const bool saved_if = image_filter_;
-    const bool saved_inv = invert_;
+    const PaintState saved_paint = paint_;
     stack_.push_back(state_);
     state_.opacity *= opacity;
-    style_ = DlDrawStyle::kFill;
-    color_ = DlColor::kBlack();
-    blend_ = DlBlendMode::kSrcOver;
-    color_source_ = false;
-    color_filter_ = false;
-    mask_filter_ = false;
-    image_filter_ = false;
-    invert_ = false;
+    paint_ = PaintState{};
     ++depth_;
     display_list->Dispatch(*this);
     --depth_;
     state_ = stack_.back();
     stack_.pop_back();
-    style_ = saved_style;
-    color_ = saved_color;
-    blend_ = saved_blend;
-    color_source_ = saved_cs;
-    color_filter_ = saved_cf;
-    mask_filter_ = saved_mf;
-    image_filter_ = saved_if;
-    invert_ = saved_inv;
+    paint_ = saved_paint;
   }
 
   void drawRect(const DlRect& rect) override {
-    if (failed_ || found_ || style_ != DlDrawStyle::kFill ||
-        blend_ != DlBlendMode::kSrcOver || color_source_ || color_filter_ ||
-        mask_filter_ || image_filter_ || invert_ ||
-        !state_.matrix.IsTranslationScaleOnly()) {
+    if (failed_ || found_ || paint_.style != DlDrawStyle::kFill ||
+        paint_.blend != DlBlendMode::kSrcOver || paint_.color_source ||
+        paint_.color_filter || paint_.mask_filter || paint_.image_filter ||
+        paint_.invert || !state_.matrix.IsTranslationScaleOnly()) {
       failed_ = true;
       return;
     }
@@ -4313,13 +3342,13 @@ class DenialSolidCapture final : public virtual DlOpReceiver,
       failed_ = true;
       return;
     }
-    const DlScalar alpha = color_.getAlphaF() * state_.opacity;
+    const DlScalar alpha = paint_.color.getAlphaF() * state_.opacity;
     if (!(alpha > 0)) {
       failed_ = true;
       return;
     }
     solid_rect = mapped;
-    solid_color = color_.withAlpha(0xFF);
+    solid_color = paint_.color.withAlpha(0xFF);
     solid_opacity = alpha;
     found_ = true;
   }
@@ -4331,6 +3360,20 @@ class DenialSolidCapture final : public virtual DlOpReceiver,
   DlScalar solid_opacity = 1;
 
  private:
+  void OnUnsupportedDraw(const char*) override { failed_ = true; }
+  DlMatrix& CurrentMatrix() override { return state_.matrix; }
+
+  struct PaintState {
+    DlDrawStyle style = DlDrawStyle::kFill;
+    DlColor color = DlColor::kBlack();
+    DlBlendMode blend = DlBlendMode::kSrcOver;
+    bool color_source = false;
+    bool color_filter = false;
+    bool mask_filter = false;
+    bool image_filter = false;
+    bool invert = false;
+  };
+
   struct State {
     DlMatrix matrix;
     std::optional<DlRect> clip;
@@ -4342,14 +3385,7 @@ class DenialSolidCapture final : public virtual DlOpReceiver,
   int depth_ = 0;
   bool failed_ = false;
   bool found_ = false;
-  DlDrawStyle style_ = DlDrawStyle::kFill;
-  DlColor color_ = DlColor::kBlack();
-  DlBlendMode blend_ = DlBlendMode::kSrcOver;
-  bool color_source_ = false;
-  bool color_filter_ = false;
-  bool mask_filter_ = false;
-  bool image_filter_ = false;
-  bool invert_ = false;
+  PaintState paint_;
 };
 
 DlRect DenialBakedClipBounds(
@@ -5249,26 +4285,36 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
                 prev.placement->exact) &&
                (denial_ticket_ == 0 || prev.storage.composer_key.has_value());
       };
-      // 1. Try exact reuse: check the same index first (O(1) fast path), then
-      // scan unmatched previous slices in case earlier slices entered or left.
-      std::optional<size_t> matched_prev;
-      bool reuse = false;
-      if (slice_index < prev_slices.size() && !prev_used[slice_index] &&
-          matches_exact(prev_slices[slice_index])) {
-        matched_prev = slice_index;
-        reuse = true;
-      } else {
+      const auto find_prev = [&](auto&& matches,
+                                 auto&& preferred) -> std::optional<size_t> {
+        if (slice_index < prev_slices.size() && !prev_used[slice_index] &&
+            matches(prev_slices[slice_index])) {
+          return slice_index;
+        }
+        std::optional<size_t> fallback;
         for (size_t k = 0; k < prev_slices.size(); ++k) {
-          if (!prev_used[k] && matches_exact(prev_slices[k])) {
-            matched_prev = k;
-            reuse = true;
-            break;
+          if (!prev_used[k] && matches(prev_slices[k])) {
+            if (preferred(prev_slices[k])) {
+              return k;
+            }
+            if (!fallback.has_value()) {
+              fallback = k;
+            }
           }
         }
-      }
+        return fallback;
+      };
+      const auto any_match = [](const DenialSlice&) { return true; };
+
+      // 1. Try exact reuse: check the same index first (O(1) fast path), then
+      // scan unmatched previous slices in case earlier slices entered or left.
+      std::optional<size_t> matched_prev = find_prev(matches_exact, any_match);
+      const bool reuse = matched_prev.has_value();
 
       // Capture rigidly-moving retained picture group and/or solid-color rect
-      // only when exact reuse missed.
+      // only when exact reuse missed. Skip solid-tile capture when Vulkan
+      // direct-draw is active because direct-draw renders solid rects directly
+      // without offscreen tile storage.
       std::vector<DenialGroupItem> group_items;
       DlMatrix picture_matrix;
       DlScalar picture_opacity = 1;
@@ -5278,7 +4324,8 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
       std::optional<uint32_t> candidate_solid_rgb;
       DlColor candidate_solid_color = DlColor::kBlack();
       if (!reuse) {
-        if (display_list->op_count(false) <= kDenialSoleOpLimit &&
+        if (!can_direct &&
+            display_list->op_count(false) <= kDenialSoleOpLimit &&
             DenialSingleDraw(display_list)) {
           DenialSolidCapture solid;
           display_list->Dispatch(solid);
@@ -5330,54 +4377,29 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
           }
         }
         // 2. Match a previous solid tile of the same RGB/MSAA.
-        if (candidate_solid_rgb.has_value()) {
-          const auto matches_solid = [&](const DenialSlice& prev) {
-            return prev.solid_rgb == candidate_solid_rgb && prev.msaa == msaa &&
-                   prev.storage.image && prev.storage.bottom_up == bottom_up &&
-                   (denial_ticket_ == 0 ||
-                    prev.storage.composer_key.has_value());
-          };
-          if (slice_index < prev_slices.size() && !prev_used[slice_index] &&
-              matches_solid(prev_slices[slice_index])) {
-            matched_prev = slice_index;
-          } else {
-            for (size_t k = 0; k < prev_slices.size(); ++k) {
-              if (!prev_used[k] && matches_solid(prev_slices[k])) {
-                matched_prev = k;
-                break;
-              }
-            }
-          }
+        if (!can_direct && candidate_solid_rgb.has_value()) {
+          matched_prev = find_prev(
+              [&](const DenialSlice& prev) {
+                return prev.solid_rgb == candidate_solid_rgb &&
+                       prev.msaa == msaa && prev.storage.image &&
+                       prev.storage.bottom_up == bottom_up &&
+                       (denial_ticket_ == 0 ||
+                        prev.storage.composer_key.has_value());
+              },
+              any_match);
         }
         // 3. Match a previous retained picture group (preferring one that
         // already holds placed storage).
         if (!matched_prev.has_value() && !group_items.empty()) {
-          const auto matches_group = [&](const DenialSlice& prev) {
-            return !prev.group_items.empty() &&
-                   DenialSameGroup(prev.group_items, group_items);
-          };
-          if (slice_index < prev_slices.size() && !prev_used[slice_index] &&
-              matches_group(prev_slices[slice_index])) {
-            matched_prev = slice_index;
-          } else {
-            std::optional<size_t> fallback_group;
-            for (size_t k = 0; k < prev_slices.size(); ++k) {
-              if (!prev_used[k] && matches_group(prev_slices[k])) {
-                if (prev_slices[k].placement.has_value() &&
-                    !prev_slices[k].placement->solid &&
-                    prev_slices[k].msaa == msaa) {
-                  matched_prev = k;
-                  break;
-                }
-                if (!fallback_group.has_value()) {
-                  fallback_group = k;
-                }
-              }
-            }
-            if (!matched_prev.has_value()) {
-              matched_prev = fallback_group;
-            }
-          }
+          matched_prev = find_prev(
+              [&](const DenialSlice& prev) {
+                return !prev.group_items.empty() &&
+                       DenialSameGroup(prev.group_items, group_items);
+              },
+              [&](const DenialSlice& prev) {
+                return prev.placement.has_value() && !prev.placement->solid &&
+                       prev.msaa == msaa;
+              });
         }
         // 4. Fallback: reuse the same index slot if still unclaimed (for
         // engine-side storage reuse / audit classification).
@@ -5424,18 +4446,10 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
             << " ops=" << display_list->op_count(true)
             << " large:" << large.str();
       }
-      if (audit) {
-        if (reuse) {
-          ++audit->slices_reused;
-        } else if (!slot.storage.image || !slot.display_list) {
-          ++audit->rendered_new;
-        } else if (slot.bounds != *bounds) {
-          ++audit->rendered_bounds;
-        } else {
-          ++audit->rendered_content;
-        }
-      }
       if (reuse) {
+        if (audit) {
+          ++audit->slices_reused;
+        }
         if (denial_direct_audit_enabled_) {
           ++denial_direct_audit_.total_slices;
           if (slot.direct.has_value()) {
@@ -5445,11 +4459,6 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
             denial_direct_audit_.direct_tex_quads +=
                 slot.direct->tex_quads.size();
           }
-        }
-        if (denial_dl_op_audit_enabled_) {
-          DenialAuditSliceOps(display_list, *bounds,
-                              pending_surface_transformation_,
-                              /*rendered=*/false, fml::TimeDelta::Zero());
         }
         continue;
       }
@@ -5477,134 +4486,36 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
           slot.picture_opacity == picture_opacity;
       if (semantic_reuse) {
         if (audit) {
-          // Undo the miss counter recorded above and count this as a reuse.
-          if (!slot.storage.image || !slot.display_list) {
-            --audit->rendered_new;
-          } else if (slot.bounds != *bounds) {
-            --audit->rendered_bounds;
-          } else {
-            --audit->rendered_content;
-          }
           ++audit->slices_reused;
         }
         slot.display_list = display_list;
-        if (denial_dl_op_audit_enabled_) {
-          DenialAuditSliceOps(display_list, *bounds,
-                              pending_surface_transformation_,
-                              /*rendered=*/false, fml::TimeDelta::Zero());
-        }
         continue;
       }
 #if defined(SHELL_ENABLE_VULKAN)
       if (can_direct) {
-        // Fast rigid-translation reuse: if the slice's retained picture group
-        // is identical and only translated in 2D without touching any outer
-        // clip edge, shift its captured shapes/quads/edges/clips in place
-        // instead of re-dispatching the DisplayList, re-tessellating paths,
-        // and re-looking up every glyph in the atlas.
-        if (same_picture && same_clip && slot.direct.has_value() &&
-            slot.transformation == pending_surface_transformation_ &&
-            slot.picture_opacity == picture_opacity &&
-            pending_surface_transformation_.IsTranslationScaleOnly()) {
-          bool pure_translate = true;
-          for (int k = 0; k < 16; ++k) {
-            if (k == 12 || k == 13) {
-              continue;
-            }
-            if (std::abs(slot.picture_matrix.m[k] - picture_matrix.m[k]) >
-                1e-5f) {
-              pure_translate = false;
-              break;
-            }
+        if (same_picture && same_clip &&
+            DenialTryShiftDirectSlice(slot, *bounds,
+                                      pending_surface_transformation_,
+                                      picture_matrix, picture_opacity,
+                                      picture_clip)) {
+          if (audit) {
+            ++audit->slices_reused;
           }
-          const float sx = pending_surface_transformation_.m[0];
-          const float sy = pending_surface_transformation_.m[5];
-          const float dx =
-              (picture_matrix.m[12] - slot.picture_matrix.m[12]) * sx;
-          const float dy =
-              (picture_matrix.m[13] - slot.picture_matrix.m[13]) * sy;
-          const bool clips_safe =
-              !picture_clip.has_value() ||
-              [&]() {
-                const DlRect clip_t = picture_clip->TransformAndClipBounds(
-                    pending_surface_transformation_);
-                return clip_t.Contains(DlRect::Make(slot.bounds)) &&
-                       clip_t.Contains(DlRect::Make(*bounds));
-              }();
-          const bool bounds_match =
-              std::abs((static_cast<float>(slot.bounds.GetLeft()) + dx) -
-                       static_cast<float>(bounds->GetLeft())) <= 1.5f &&
-              std::abs((static_cast<float>(slot.bounds.GetTop()) + dy) -
-                       static_cast<float>(bounds->GetTop())) <= 1.5f &&
-              std::abs((static_cast<float>(slot.bounds.GetRight()) + dx) -
-                       static_cast<float>(bounds->GetRight())) <= 1.5f &&
-              std::abs((static_cast<float>(slot.bounds.GetBottom()) + dy) -
-                       static_cast<float>(bounds->GetBottom())) <= 1.5f;
-          if (pure_translate && clips_safe && bounds_match) {
-            if (dx != 0.0f || dy != 0.0f) {
-              auto& d = *slot.direct;
-              for (auto& s : d.shapes) {
-                s.rect[0] += dx;
-                s.rect[1] += dy;
-                s.rect[2] += dx;
-                s.rect[3] += dy;
-                if (s.grad_count > 0) {
-                  s.grad_pts[0] += dx;
-                  s.grad_pts[1] += dy;
-                  s.grad_pts[2] += dx;
-                  s.grad_pts[3] += dy;
-                }
-              }
-              for (auto& q : d.tex_quads) {
-                q.dst[0] += dx;
-                q.dst[1] += dy;
-                q.dst[2] += dx;
-                q.dst[3] += dy;
-              }
-              for (auto& c : d.clips) {
-                c.rect[0] += dx;
-                c.rect[1] += dy;
-                c.rect[2] += dx;
-                c.rect[3] += dy;
-              }
-              for (auto& e : d.edges) {
-                e[0] += dx;
-                e[1] += dy;
-                e[2] += dx;
-                e[3] += dy;
-              }
-            }
-            if (audit) {
-              if (!slot.storage.image || !slot.display_list) {
-                --audit->rendered_new;
-              } else if (slot.bounds != *bounds) {
-                --audit->rendered_bounds;
-              } else {
-                --audit->rendered_content;
-              }
-              ++audit->slices_reused;
-            }
-            if (denial_direct_audit_enabled_) {
-              ++denial_direct_audit_.total_slices;
-              ++denial_direct_audit_.direct_slices;
-              ++denial_direct_audit_.direct_reused;
-              denial_direct_audit_.direct_shapes += slot.direct->shapes.size();
-              denial_direct_audit_.direct_tex_quads +=
-                  slot.direct->tex_quads.size();
-            }
-            slot.display_list = display_list;
-            slot.bounds = *bounds;
-            slot.group_items = std::move(group_items);
-            slot.picture_matrix = picture_matrix;
-            slot.picture_opacity = picture_opacity;
-            slot.picture_clip = picture_clip;
-            if (denial_dl_op_audit_enabled_) {
-              DenialAuditSliceOps(display_list, *bounds,
-                                  pending_surface_transformation_,
-                                  /*rendered=*/false, fml::TimeDelta::Zero());
-            }
-            continue;
+          if (denial_direct_audit_enabled_) {
+            ++denial_direct_audit_.total_slices;
+            ++denial_direct_audit_.direct_slices;
+            ++denial_direct_audit_.direct_reused;
+            denial_direct_audit_.direct_shapes += slot.direct->shapes.size();
+            denial_direct_audit_.direct_tex_quads +=
+                slot.direct->tex_quads.size();
           }
+          slot.display_list = display_list;
+          slot.bounds = *bounds;
+          slot.group_items = std::move(group_items);
+          slot.picture_matrix = picture_matrix;
+          slot.picture_opacity = picture_opacity;
+          slot.picture_clip = picture_clip;
+          continue;
         }
         DenialDirectSlice captured;
         bool atlas_touched = false;
@@ -5616,15 +4527,6 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
           slices_rendered = true;
         }
         if (ok) {
-          if (audit) {
-            if (!slot.storage.image || !slot.display_list) {
-              --audit->rendered_new;
-            } else if (slot.bounds != *bounds) {
-              --audit->rendered_bounds;
-            } else {
-              --audit->rendered_content;
-            }
-          }
           if (slot.placement.has_value()) {
             representation_damage.push_back(slot.bounds);
             representation_damage.push_back(*bounds);
@@ -5648,11 +4550,6 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
           slot.bounds = *bounds;
           slot.transformation = pending_surface_transformation_;
           slot.msaa = msaa;
-          if (denial_dl_op_audit_enabled_) {
-            DenialAuditSliceOps(display_list, *bounds,
-                                pending_surface_transformation_,
-                                /*rendered=*/false, fml::TimeDelta::Zero());
-          }
           continue;
         }
         if (denial_direct_audit_enabled_) {
@@ -5663,6 +4560,15 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
         }
       }
 #endif  // SHELL_ENABLE_VULKAN
+      if (audit) {
+        if (!slot.storage.image || !slot.display_list) {
+          ++audit->rendered_new;
+        } else if (slot.bounds != *bounds) {
+          ++audit->rendered_bounds;
+        } else {
+          ++audit->rendered_content;
+        }
+      }
       const bool moved = same_picture &&
                          (!DenialSamePlace(slot.picture_matrix, picture_matrix,
                                            group_bounds) ||
@@ -5809,11 +4715,9 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
           ++audit->placed_settled;
         }
       }
-      fml::TimeDelta slice_render_dt;
       if (render) {
         const fml::TimePoint render_start =
-            (audit || denial_dl_op_audit_enabled_) ? fml::TimePoint::Now()
-                                                   : fml::TimePoint();
+            audit ? fml::TimePoint::Now() : fml::TimePoint();
         const DlISize needed(DenialRoundSliceExtent(render_bounds.GetWidth()),
                              DenialRoundSliceExtent(render_bounds.GetHeight()));
         uint64_t allocations = 0;
@@ -5865,12 +4769,9 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
           composed = false;
           break;
         }
-        if (audit || denial_dl_op_audit_enabled_) {
-          slice_render_dt = fml::TimePoint::Now() - render_start;
-        }
         if (audit) {
           audit->slice_render_time =
-              audit->slice_render_time + slice_render_dt;
+              audit->slice_render_time + (fml::TimePoint::Now() - render_start);
           audit->rendered_pixels += DenialSliceArea(slot.storage.size);
           audit->rendered_slice_pixels += DenialSliceArea(needed);
           if (placement.has_value()) {
@@ -5879,11 +4780,6 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
           audit->slice_allocations += allocations;
           audit->slice_pool_reuses += pool_reuses;
         }
-      }
-      if (denial_dl_op_audit_enabled_) {
-        DenialAuditSliceOps(display_list, *bounds,
-                            pending_surface_transformation_, render,
-                            slice_render_dt);
       }
       slot.display_list = display_list;
       slot.bounds = *bounds;
@@ -5975,9 +4871,6 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
       view_slices.tree = denial_frame_tree_;
       view_slices.frame_size = pending_frame_size_;
       view_slices.transformation = pending_surface_transformation_;
-      if (denial_dl_op_audit_enabled_) {
-        DenialMaybeLogDlOpCensus();
-      }
       if (denial_direct_audit_enabled_) {
         DenialMaybeLogDirectAudit();
       }
