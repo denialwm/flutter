@@ -79,6 +79,12 @@ struct PrerollContext {
   // target per physical output. Layers with output-relative geometry resolve
   // against this logical size while traversing that output's source crop.
   std::optional<DlSize> denial_render_output_logical_size;
+
+  // Ancestors that wrap their children in a saveLayer only while painting
+  // (a shader mask, a clip with antiAliasWithSaveLayer), which the state
+  // stack does not show during Preroll. Denial never splits a slice inside
+  // one: the slice would leave the saveLayer and lose what it applies.
+  int denial_paint_save_layers = 0;
 };
 
 struct PaintContext {

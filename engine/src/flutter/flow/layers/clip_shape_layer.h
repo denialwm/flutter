@@ -65,7 +65,13 @@ class ClipShapeLayer : public CacheableContainerLayer {
     ApplyClip(mutator);
 
     DlRect child_paint_bounds;
+    if (uses_save_layer) {
+      ++context->denial_paint_save_layers;
+    }
     PrerollChildren(context, &child_paint_bounds);
+    if (uses_save_layer) {
+      --context->denial_paint_save_layers;
+    }
     set_paint_bounds(
         child_paint_bounds.IntersectionOrEmpty(clip_shape_bounds()));
 

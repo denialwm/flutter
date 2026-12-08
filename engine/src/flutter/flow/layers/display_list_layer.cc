@@ -113,6 +113,7 @@ void DisplayListLayer::Preroll(PrerollContext* context) {
         bounds_.TransformAndClipBounds(context->state_stack.matrix());
     const bool clean =
         !context->state_stack.has_active_save_layer() &&
+        context->denial_paint_save_layers == 0 &&
         context->state_stack.outstanding_opacity() == SK_Scalar1 &&
         !context->state_stack.outstanding_color_filter() &&
         !context->state_stack.outstanding_image_filter() &&
