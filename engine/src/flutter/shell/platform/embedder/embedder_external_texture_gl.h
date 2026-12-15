@@ -5,9 +5,12 @@
 #ifndef FLUTTER_SHELL_PLATFORM_EMBEDDER_EMBEDDER_EXTERNAL_TEXTURE_GL_H_
 #define FLUTTER_SHELL_PLATFORM_EMBEDDER_EMBEDDER_EXTERNAL_TEXTURE_GL_H_
 
+#include <functional>
+
 #include "flutter/common/graphics/texture.h"
 #include "flutter/fml/macros.h"
 #include "flutter/shell/platform/embedder/embedder.h"
+#include "flutter/shell/platform/embedder/embedder_external_texture_presentation.h"
 #include "third_party/skia/include/core/SkSize.h"
 
 namespace flutter {
@@ -16,9 +19,15 @@ class EmbedderExternalTextureGL : public flutter::Texture {
  public:
   using ExternalTextureCallback = std::function<
       std::unique_ptr<FlutterOpenGLTexture>(int64_t, size_t, size_t)>;
+  using ExternalTextureGlStateCallback = std::function<bool(int64_t)>;
+  using ExternalTexturePresentationCallback =
+      std::function<bool(int64_t, DenialFlutterExternalTexturePresentation*)>;
 
-  EmbedderExternalTextureGL(int64_t texture_identifier,
-                            const ExternalTextureCallback& callback);
+  EmbedderExternalTextureGL(
+      int64_t texture_identifier,
+      const ExternalTextureCallback& callback,
+      const ExternalTextureGlStateCallback& gl_state_callback,
+      ExternalTexturePresentationCallback presentation_callback = {});
 
   ~EmbedderExternalTextureGL();
 
@@ -30,6 +39,13 @@ class EmbedderExternalTextureGL : public flutter::Texture {
 
   // |flutter::Texture|
   void OnGrContextCreated() override;
+  void PaintWindow(PaintContext& context,
+                   const DlRect& texture_bounds,
+                   const DlMatrix& texture_transform,
+                   const DlWindowSurfaceFilter& window,
+                   std::optional<int64_t> backdrop_id,
+                   DlImageSampling sampling,
+                   DlScalar surface_opacity) override;
 
   // |flutter::Texture|
   void OnGrContextDestroyed() override;
@@ -42,21 +58,26 @@ class EmbedderExternalTextureGL : public flutter::Texture {
 
  private:
   const ExternalTextureCallback& external_texture_callback_;
+  const ExternalTextureGlStateCallback& external_texture_gl_state_callback_;
   sk_sp<DlImage> last_image_;
+  ExternalTexturePresentationCallback presentation_callback_;
+  DenialTexturePresentation presentation_;
+  void PrepareImage(PaintContext& context, const DlRect& bounds);
 
   sk_sp<DlImage> ResolveTexture(int64_t texture_id,
                                 GrDirectContext* context,
                                 impeller::AiksContext* aiks_context,
                                 const SkISize& size);
 
+#if !SLIMPELLER
   sk_sp<DlImage> ResolveTextureSkia(int64_t texture_id,
                                     GrDirectContext* context,
                                     const SkISize& size);
+#endif  // !SLIMPELLER
 
   sk_sp<DlImage> ResolveTextureImpeller(int64_t texture_id,
                                         impeller::AiksContext* aiks_context,
                                         const SkISize& size);
-
   FML_DISALLOW_COPY_AND_ASSIGN(EmbedderExternalTextureGL);
 };
 

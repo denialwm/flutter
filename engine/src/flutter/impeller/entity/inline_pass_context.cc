@@ -18,8 +18,12 @@
 namespace impeller {
 
 InlinePassContext::InlinePassContext(const ContentContext& renderer,
-                                     EntityPassTarget& pass_target)
-    : renderer_(renderer), pass_target_(pass_target) {}
+                                     EntityPassTarget& pass_target,
+                                     bool preserve_depth_stencil_between_passes)
+    : renderer_(renderer),
+      pass_target_(pass_target),
+      preserve_depth_stencil_between_passes_(
+          preserve_depth_stencil_between_passes) {}
 
 InlinePassContext::~InlinePassContext() {
   EndPass();
@@ -49,6 +53,10 @@ bool InlinePassContext::EndPass(bool is_onscreen) {
   if (!pass_->EncodeCommands()) {
     VALIDATION_LOG << "Failed to encode and submit command buffer while ending "
                       "render pass.";
+    // Ended either way: the destructor must not encode it again.
+    pass_ = nullptr;
+    command_buffer_ = nullptr;
+    renderer_.RecordPassFailure();
     return false;
   }
 
@@ -58,17 +66,23 @@ bool InlinePassContext::EndPass(bool is_onscreen) {
     fml::Status mip_status = AddMipmapGeneration(
         command_buffer_, renderer_.GetContext(), target_texture);
     if (!mip_status.ok()) {
+      pass_ = nullptr;
+      command_buffer_ = nullptr;
+      renderer_.RecordPassFailure();
       return false;
     }
   }
 
   pass_ = nullptr;
-  if (is_onscreen) {
-    return renderer_.GetContext()->SubmitOnscreen(std::move(command_buffer_));
-  } else {
-    return renderer_.GetContext()->EnqueueCommandBuffer(
-        std::move(command_buffer_));
+  const bool submitted =
+      is_onscreen
+          ? renderer_.GetContext()->SubmitOnscreen(std::move(command_buffer_))
+          : renderer_.GetContext()->EnqueueCommandBuffer(
+                std::move(command_buffer_));
+  if (!submitted) {
+    renderer_.RecordPassFailure();
   }
+  return submitted;
 }
 
 EntityPassTarget& InlinePassContext::GetPassTarget() const {
@@ -87,6 +101,7 @@ const std::shared_ptr<RenderPass>& InlinePassContext::GetRenderPass() {
   command_buffer_ = renderer_.GetContext()->CreateCommandBuffer();
   if (!command_buffer_) {
     VALIDATION_LOG << "Could not create command buffer.";
+    renderer_.RecordPassFailure();
     return pass_;
   }
 
@@ -97,8 +112,13 @@ const std::shared_ptr<RenderPass>& InlinePassContext::GetRenderPass() {
     bool is_msaa =
         pass_target_.GetRenderTarget().GetColorAttachment(0).resolve_texture !=
         nullptr;
-    if (pass_count_ > 0 && is_msaa) {
-      pass_target_.Flip(renderer_);
+    if (pass_count_ > 0 && is_msaa && !pass_target_.Flip(renderer_)) {
+      // No second resolve image: the resumed pass would sample the one it
+      // resolves into.
+      VALIDATION_LOG << "Could not flip the pass target.";
+      command_buffer_ = nullptr;
+      renderer_.RecordPassFailure();
+      return pass_;
     }
   }
 
@@ -109,8 +129,6 @@ const std::shared_ptr<RenderPass>& InlinePassContext::GetRenderPass() {
 
   if (pass_count_ > 0) {
     color0.load_action = is_msaa ? LoadAction::kClear : LoadAction::kLoad;
-  } else {
-    color0.load_action = LoadAction::kClear;
   }
 
   color0.store_action =
@@ -120,22 +138,28 @@ const std::shared_ptr<RenderPass>& InlinePassContext::GetRenderPass() {
   if (!depth.has_value()) {
     VALIDATION_LOG << "Depth attachment unexpectedly missing from the "
                       "EntityPass render target.";
+    renderer_.RecordPassFailure();
     return pass_;
   }
-  depth->load_action = LoadAction::kClear;
-  depth->store_action = StoreAction::kDontCare;
-  pass_target_.target_.SetDepthAttachment(depth.value());
-
   auto stencil = pass_target_.GetRenderTarget().GetStencilAttachment();
   if (!depth.has_value() || !stencil.has_value()) {
     VALIDATION_LOG << "Stencil/Depth attachment unexpectedly missing from the "
                       "EntityPass render target.";
+    renderer_.RecordPassFailure();
     return pass_;
   }
-  stencil->load_action = LoadAction::kClear;
-  stencil->store_action = StoreAction::kDontCare;
-  depth->load_action = LoadAction::kClear;
-  depth->store_action = StoreAction::kDontCare;
+  const bool load_preserved_depth_stencil =
+      preserve_depth_stencil_between_passes_ && pass_count_ > 0u;
+  depth->load_action =
+      load_preserved_depth_stencil ? LoadAction::kLoad : LoadAction::kClear;
+  depth->store_action = preserve_depth_stencil_between_passes_
+                            ? StoreAction::kStore
+                            : StoreAction::kDontCare;
+  stencil->load_action =
+      load_preserved_depth_stencil ? LoadAction::kLoad : LoadAction::kClear;
+  stencil->store_action = preserve_depth_stencil_between_passes_
+                              ? StoreAction::kStore
+                              : StoreAction::kDontCare;
   pass_target_.target_.SetDepthAttachment(depth);
   pass_target_.target_.SetStencilAttachment(stencil.value());
   pass_target_.target_.SetColorAttachment(color0, 0);
@@ -143,6 +167,7 @@ const std::shared_ptr<RenderPass>& InlinePassContext::GetRenderPass() {
   pass_ = command_buffer_->CreateRenderPass(pass_target_.GetRenderTarget());
   if (!pass_) {
     VALIDATION_LOG << "Could not create render pass.";
+    renderer_.RecordPassFailure();
     return pass_;
   }
   pass_->SetLabel("EntityPass Render Pass");
@@ -153,6 +178,10 @@ const std::shared_ptr<RenderPass>& InlinePassContext::GetRenderPass() {
 
 uint32_t InlinePassContext::GetPassCount() const {
   return pass_count_;
+}
+
+bool InlinePassContext::PreservesDepthStencilBetweenPasses() const {
+  return preserve_depth_stencil_between_passes_;
 }
 
 }  // namespace impeller

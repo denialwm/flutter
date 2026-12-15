@@ -17,6 +17,7 @@
 #include "impeller/core/formats.h"
 #include "impeller/renderer/backend/gles/buffer_bindings_gles.h"
 #include "impeller/renderer/backend/gles/context_gles.h"
+#include "impeller/renderer/backend/gles/denial_gpu_audit_gles.h"
 #include "impeller/renderer/backend/gles/device_buffer_gles.h"
 #include "impeller/renderer/backend/gles/formats_gles.h"
 #include "impeller/renderer/backend/gles/gpu_tracer_gles.h"
@@ -457,6 +458,17 @@ void RenderPassGLES::ResetGLState(const ProcTableGLES& gl) {
   TRACE_EVENT0("impeller", "RenderPassGLES::EncodeCommandsInReactor");
 
   const auto& gl = reactor.GetProcTable();
+  const ISize target_size = pass_data.color_attachment->GetSize();
+  const uint64_t target_pixels =
+      static_cast<uint64_t>(std::max<int64_t>(0, target_size.Area()));
+  DenialGpuAuditGLES& denial_gpu_audit = GetDenialGpuAuditGLES();
+  denial_gpu_audit.Poll(gl);
+  const DenialGpuAuditStage pass_audit_stage =
+      DenialGpuAuditGLES::ClassifyPass(pass_data.label);
+  const DenialGpuAuditGLES::Token pass_audit_token =
+      denial_gpu_audit.Begin(gl, pass_audit_stage, target_pixels);
+  fml::ScopedCleanupClosure finish_pass_audit(
+      [&] { denial_gpu_audit.End(gl, pass_audit_token); });
 #ifdef IMPELLER_DEBUG
   tracer->MarkFrameStart(gl);
 
@@ -470,7 +482,10 @@ void RenderPassGLES::ResetGLState(const ProcTableGLES& gl) {
 #endif  // IMPELLER_DEBUG
 
   TextureGLES& color_gles = TextureGLES::Cast(*pass_data.color_attachment);
-  const bool is_wrapped_fbo = color_gles.IsWrapped();
+  // Only a wrapped framebuffer is its own render target. A wrapped texture
+  // (externally owned storage, such as Denial's composer slices) attaches to
+  // an offscreen FBO like any other texture.
+  const bool is_wrapped_fbo = color_gles.GetFBO().has_value();
 
   std::optional<GLuint> fbo = 0;
   if (is_wrapped_fbo) {
@@ -479,10 +494,11 @@ void RenderPassGLES::ResetGLState(const ProcTableGLES& gl) {
       gl.BindFramebuffer(GL_FRAMEBUFFER, *color_gles.GetFBO());
     }
   } else {
-    // Create (once) and bind an offscreen FBO. The cached FBO remembers which
-    // subresource it is bound to, so it is re-attached only when freshly
-    // created or when rendering into a different mip level or slice of the
-    // same texture.
+    // Create (once) and bind an offscreen FBO. The cached FBO remembers what
+    // it is bound to, so it is re-attached only when freshly created, when
+    // rendering into a different mip level or slice of the same texture, or
+    // when the pass brings other depth/stencil textures: a retained color
+    // texture may get new transient ones for every render.
     bool needs_attachment = false;
     if (color_gles.GetCachedFBO().IsDead()) {
       color_gles.SetCachedFBO(
@@ -495,29 +511,37 @@ void RenderPassGLES::ResetGLState(const ProcTableGLES& gl) {
     }
     gl.BindFramebuffer(GL_FRAMEBUFFER, fbo.value());
 
+    TextureGLES* depth = TextureGLES::Cast(pass_data.depth_attachment.get());
+    TextureGLES* stencil =
+        TextureGLES::Cast(pass_data.stencil_attachment.get());
     if (needs_attachment ||
-        !color_gles.CachedFBOMatchesSubresource(pass_data.color_mip_level,
-                                                pass_data.color_slice)) {
+        !color_gles.CachedFBOMatchesAttachments(
+            pass_data.color_mip_level, pass_data.color_slice, depth, stencil)) {
       if (!color_gles.SetAsFramebufferAttachment(
               GL_FRAMEBUFFER, TextureGLES::AttachmentType::kColor0,
               pass_data.color_mip_level, pass_data.color_slice)) {
         return false;
       }
 
-      if (auto depth = TextureGLES::Cast(pass_data.depth_attachment.get())) {
+      if (depth) {
         if (!depth->SetAsFramebufferAttachment(
                 GL_FRAMEBUFFER, TextureGLES::AttachmentType::kDepth,
                 pass_data.depth_mip_level, pass_data.depth_slice)) {
           return false;
         }
+      } else if (!needs_attachment) {
+        gl.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+                                   GL_RENDERBUFFER, 0);
       }
-      if (auto stencil =
-              TextureGLES::Cast(pass_data.stencil_attachment.get())) {
+      if (stencil) {
         if (!stencil->SetAsFramebufferAttachment(
                 GL_FRAMEBUFFER, TextureGLES::AttachmentType::kStencil,
                 pass_data.stencil_mip_level, pass_data.stencil_slice)) {
           return false;
         }
+      } else if (!needs_attachment) {
+        gl.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT,
+                                   GL_RENDERBUFFER, 0);
       }
 
       auto status = gl.CheckFramebufferStatusDebug(GL_FRAMEBUFFER);
@@ -526,24 +550,26 @@ void RenderPassGLES::ResetGLState(const ProcTableGLES& gl) {
                        << DebugToFramebufferError(status);
         return false;
       }
-      color_gles.SetCachedFBOSubresource(pass_data.color_mip_level,
-                                         pass_data.color_slice);
+      color_gles.SetCachedFBOAttachments(pass_data.color_mip_level,
+                                         pass_data.color_slice, depth, stencil);
     }
   }
 
-  gl.ClearColor(pass_data.clear_color.red,    // red
-                pass_data.clear_color.green,  // green
-                pass_data.clear_color.blue,   // blue
-                pass_data.clear_color.alpha   // alpha
-  );
-  if (pass_data.depth_attachment) {
+  if (pass_data.clear_color_attachment) {
+    gl.ClearColor(pass_data.clear_color.red,    // red
+                  pass_data.clear_color.green,  // green
+                  pass_data.clear_color.blue,   // blue
+                  pass_data.clear_color.alpha   // alpha
+    );
+  }
+  if (pass_data.clear_depth_attachment && pass_data.depth_attachment) {
     if (gl.DepthRangef.IsAvailable()) {
       gl.ClearDepthf(pass_data.clear_depth);
     } else {
       gl.ClearDepth(pass_data.clear_depth);
     }
   }
-  if (pass_data.stencil_attachment) {
+  if (pass_data.clear_stencil_attachment && pass_data.stencil_attachment) {
     gl.ClearStencil(pass_data.clear_stencil);
   }
 
@@ -551,22 +577,22 @@ void RenderPassGLES::ResetGLState(const ProcTableGLES& gl) {
   if (pass_data.clear_color_attachment) {
     clear_bits |= GL_COLOR_BUFFER_BIT;
   }
-  if (pass_data.clear_depth_attachment) {
+  if (pass_data.clear_depth_attachment && pass_data.depth_attachment) {
     clear_bits |= GL_DEPTH_BUFFER_BIT;
   }
-  if (pass_data.clear_stencil_attachment) {
+  if (pass_data.clear_stencil_attachment && pass_data.stencil_attachment) {
     clear_bits |= GL_STENCIL_BUFFER_BIT;
   }
 
   RenderPassGLES::ResetGLState(gl);
 
-  gl.Clear(clear_bits);
+  if (clear_bits != 0u) {
+    gl.Clear(clear_bits);
+  }
 
   // Both the viewport and scissor are specified in framebuffer coordinates.
   // Impeller's framebuffer coordinate system is top left origin, but OpenGL's
   // is bottom left origin, so we convert the coordinates here.
-  ISize target_size = pass_data.color_attachment->GetSize();
-
   // Offscreen (non-wrapped) FBOs always flip in the vertex shader so they are
   // stored with a top-left origin, matching Impeller's coordinate system. See
   // https://github.com/flutter/flutter/issues/186554.
@@ -575,13 +601,12 @@ void RenderPassGLES::ResetGLState(const ProcTableGLES& gl) {
   // - Bottom-left (the OpenGL default): no flip.
   // - Top-left (currently only the Windows embedder, via ANGLE's
   //   EGL_SURFACE_ORIENTATION_INVERT_Y_ANGLE): flip, like offscreen FBOs.
-  //   The whole pipeline is then in one orientation, so the blit that
-  //   presents a wrapped framebuffer to the swapchain is a straight 1:1 copy,
-  //   which lets the driver resolve or DMA it instead of running a
-  //   full-screen shader pass to flip it.
+  //
+  // Denial: a texture stored bottom-up renders as borrowed FBOs do (no flip).
   const bool top_left_default_framebuffer_origin =
       ContextGLES::Cast(*impeller_context).HasTopLeftDefaultFramebufferOrigin();
-  const bool flip_y = !is_wrapped_fbo || top_left_default_framebuffer_origin;
+  const bool flip_y = !color_gles.IsStoredBottomUp() &&
+                      (!is_wrapped_fbo || top_left_default_framebuffer_origin);
   const float y_flip_value = flip_y ? -1.0f : 1.0f;
 
   RenderPassStateCache state_cache;
@@ -599,10 +624,10 @@ void RenderPassGLES::ResetGLState(const ProcTableGLES& gl) {
     }
 #endif  // IMPELLER_DEBUG
     const auto& pipeline = PipelineGLES::Cast(*command.pipeline);
-    impeller_context->GetPipelineLibrary()->LogPipelineUsage(
-        pipeline.GetDescriptor());
+    const auto& descriptor = pipeline.GetDescriptor();
+    impeller_context->GetPipelineLibrary()->LogPipelineUsage(descriptor);
     const auto* color_attachment =
-        pipeline.GetDescriptor().GetLegacyCompatibleColorAttachment();
+        descriptor.GetLegacyCompatibleColorAttachment();
     if (!color_attachment) {
       VALIDATION_LOG
           << "Color attachment is too complicated for a legacy renderer.";
@@ -694,10 +719,9 @@ void RenderPassGLES::ResetGLState(const ProcTableGLES& gl) {
     // correct; full triangle outlines won't be drawn and disconnected
     // geometry may appear connected. However this can still be useful for
     // wireframe debug views.
-    GLenum mode =
-        pipeline.GetDescriptor().GetPolygonMode() == PolygonMode::kLine
-            ? GL_LINE_STRIP
-            : ToMode(pipeline.GetDescriptor().GetPrimitiveType());
+    GLenum mode = descriptor.GetPolygonMode() == PolygonMode::kLine
+                      ? GL_LINE_STRIP
+                      : ToMode(descriptor.GetPrimitiveType());
 
     //--------------------------------------------------------------------------
     /// Finally! Invoke the draw call.
@@ -741,6 +765,70 @@ void RenderPassGLES::ResetGLState(const ProcTableGLES& gl) {
           static_cast<uintptr_t>(index_buffer_view.GetRange().offset));
     }
 
+    std::optional<DenialGpuAuditStage> command_audit_stage;
+    if (pass_audit_stage == DenialGpuAuditStage::kRootPass) {
+      switch (command.audit_category) {
+        case CommandAuditCategory::kNone:
+          command_audit_stage = DenialGpuAuditStage::kRootOtherDraw;
+          break;
+        case CommandAuditCategory::kSceneTexture:
+          command_audit_stage = DenialGpuAuditStage::kRootSceneTexture;
+          break;
+        case CommandAuditCategory::kExternalTexture:
+          command_audit_stage = DenialGpuAuditStage::kRootExternalTexture;
+          break;
+        case CommandAuditCategory::kTiledTexture:
+          command_audit_stage = DenialGpuAuditStage::kRootTiledTexture;
+          break;
+        case CommandAuditCategory::kClipDirect:
+          command_audit_stage = DenialGpuAuditStage::kRootClipDirect;
+          break;
+        case CommandAuditCategory::kClipStencil:
+          command_audit_stage = DenialGpuAuditStage::kRootClipStencil;
+          break;
+        case CommandAuditCategory::kClipCover:
+          command_audit_stage = DenialGpuAuditStage::kRootClipCover;
+          break;
+        case CommandAuditCategory::kClipReplayStencil:
+          command_audit_stage = DenialGpuAuditStage::kRootClipReplayStencil;
+          break;
+        case CommandAuditCategory::kClipReplayCover:
+          command_audit_stage = DenialGpuAuditStage::kRootClipReplayCover;
+          break;
+        case CommandAuditCategory::kSolid:
+          command_audit_stage = DenialGpuAuditStage::kRootSolid;
+          break;
+        case CommandAuditCategory::kText:
+          command_audit_stage = DenialGpuAuditStage::kRootText;
+          break;
+        case CommandAuditCategory::kAtlas:
+          command_audit_stage = DenialGpuAuditStage::kRootAtlas;
+          break;
+        case CommandAuditCategory::kBackdropCachedComposite:
+          command_audit_stage = DenialGpuAuditStage::kBackdropCachedComposite;
+          break;
+        case CommandAuditCategory::kBackdropSurfaceComposite:
+          command_audit_stage = DenialGpuAuditStage::kBackdropSurfaceComposite;
+          break;
+        case CommandAuditCategory::kBackdropRestore:
+          command_audit_stage = DenialGpuAuditStage::kBackdropRestore;
+          break;
+        case CommandAuditCategory::kMsaaBackdropRestore:
+          command_audit_stage = DenialGpuAuditStage::kMsaaBackdropRestore;
+          break;
+      }
+    }
+    uint64_t command_pixels = target_pixels;
+    if (command.scissor.has_value()) {
+      command_pixels = static_cast<uint64_t>(
+          std::max<int64_t>(0, command.scissor->GetSize().Area()));
+    }
+    const DenialGpuAuditGLES::Token command_audit_token =
+        command_audit_stage.has_value()
+            ? denial_gpu_audit.Begin(gl, command_audit_stage.value(),
+                                     command_pixels)
+            : DenialGpuAuditGLES::Token{};
+
     // A non-instanced draw of the bound geometry. Used directly for ordinary
     // draws and once per instance when emulating instancing.
     const auto draw_geometry = [&]() {
@@ -766,6 +854,7 @@ void RenderPassGLES::ResetGLState(const ProcTableGLES& gl) {
                     gl, vertex_desc_gles,
                     vertex_buffers[i + command.vertex_buffers.offset], i,
                     instance)) {
+              denial_gpu_audit.End(gl, command_audit_token);
               return false;
             }
           }
@@ -792,6 +881,7 @@ void RenderPassGLES::ResetGLState(const ProcTableGLES& gl) {
     } else {
       draw_geometry();
     }
+    denial_gpu_audit.End(gl, command_audit_token);
 
     //--------------------------------------------------------------------------
     /// Unbind vertex attribs.
@@ -842,6 +932,9 @@ void RenderPassGLES::ResetGLState(const ProcTableGLES& gl) {
     RenderPassGLES::ResetGLState(gl);
     auto size = pass_data.color_attachment->GetSize();
 
+    const DenialGpuAuditGLES::Token resolve_audit_token =
+        denial_gpu_audit.Begin(gl, DenialGpuAuditStage::kResolve,
+                               static_cast<uint64_t>(size.Area()));
     gl.BlitFramebuffer(/*srcX0=*/0,
                        /*srcY0=*/0,
                        /*srcX1=*/size.width,
@@ -852,6 +945,7 @@ void RenderPassGLES::ResetGLState(const ProcTableGLES& gl) {
                        /*dstY1=*/size.height,
                        /*mask=*/GL_COLOR_BUFFER_BIT,
                        /*filter=*/GL_NEAREST);
+    denial_gpu_audit.End(gl, resolve_audit_token);
 
     gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, GL_NONE);
     gl.BindFramebuffer(GL_READ_FRAMEBUFFER, GL_NONE);

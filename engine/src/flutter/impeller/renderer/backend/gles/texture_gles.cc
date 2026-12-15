@@ -13,8 +13,10 @@
 #include "flutter/fml/trace_event.h"
 #include "impeller/base/allocation.h"
 #include "impeller/base/validation.h"
+#include "impeller/core/denial_live_textures.h"
 #include "impeller/core/formats.h"
 #include "impeller/core/texture_descriptor.h"
+#include "impeller/renderer/backend/gles/denial_resource_audit_gles.h"
 #include "impeller/renderer/backend/gles/formats_gles.h"
 
 namespace impeller {
@@ -39,6 +41,7 @@ static bool IsDepthStencilFormat(PixelFormat format) {
     case PixelFormat::kB10G10R10XR:
     case PixelFormat::kB10G10R10XRSRGB:
     case PixelFormat::kB10G10R10A10XR:
+    case PixelFormat::kR10G10B10A2UNormInt:
     case PixelFormat::kR32Float:
     case PixelFormat::kBC1RGBAUNormInt:
     case PixelFormat::kBC1RGBAUNormIntSRGB:
@@ -104,6 +107,28 @@ std::shared_ptr<TextureGLES> TextureGLES::WrapFBO(
   return texture;
 }
 
+std::shared_ptr<TextureGLES> TextureGLES::WrapFBOTexture(
+    std::shared_ptr<ReactorGLES> reactor,
+    TextureDescriptor desc,
+    GLuint fbo,
+    GLuint texture_name) {
+  if (!reactor || texture_name == GL_NONE) {
+    return nullptr;
+  }
+  HandleGLES texture_handle =
+      reactor->CreateHandle(HandleType::kTexture, texture_name);
+  if (!reactor->RegisterCleanupCallback(texture_handle, [] {})) {
+    reactor->CollectHandle(texture_handle);
+    return nullptr;
+  }
+  auto texture = std::shared_ptr<TextureGLES>(
+      new TextureGLES(std::move(reactor), desc, false, fbo, texture_handle));
+  if (!texture->IsValid()) {
+    return nullptr;
+  }
+  return texture;
+}
+
 std::shared_ptr<TextureGLES> TextureGLES::WrapTexture(
     std::shared_ptr<ReactorGLES> reactor,
     TextureDescriptor desc,
@@ -158,6 +183,7 @@ TextureGLES::TextureGLES(std::shared_ptr<ReactorGLES> reactor,
                      : UniqueHandleGLES::MakeUntracked(reactor_,
                                                        ToHandleType(type_)))),
       is_wrapped_(fbo.has_value() || external_handle.has_value()),
+      is_texture_backed_fbo_(fbo.has_value() && external_handle.has_value()),
       wrapped_fbo_(fbo) {
   // Ensure the texture descriptor itself is valid.
   if (!GetTextureDescriptor().IsValid()) {
@@ -175,6 +201,21 @@ TextureGLES::TextureGLES(std::shared_ptr<ReactorGLES> reactor,
   }
 
   is_valid_ = true;
+  if (!is_wrapped_) {
+    const auto& descriptor = GetTextureDescriptor();
+    DenialLiveTextures::Created(
+        this, tex_size.width, tex_size.height,
+        static_cast<int>(descriptor.format),
+        BytesPerPixelForPixelFormat(descriptor.format),
+        static_cast<int>(descriptor.sample_count), descriptor.mip_count,
+        type_ == Type::kRenderBuffer || type_ == Type::kRenderBufferMultisampled
+            ? "renderbuffer"
+            : "");
+  }
+}
+
+TextureGLES::~TextureGLES() {
+  DenialLiveTextures::Destroyed(this);
 }
 
 void TextureGLES::Leak() {
@@ -187,7 +228,24 @@ bool TextureGLES::IsValid() const {
 }
 
 // |Texture|
+Scalar TextureGLES::GetYCoordScale() const {
+  // Offscreen GLES passes are stored top-down by the backend's vertex-stage
+  // flip. A borrowed FBO is deliberately excluded from that flip, and Denial
+  // exposes its borrowed color attachment for in-place backdrop reads.
+  return is_texture_backed_fbo_ || stored_bottom_up_ ? -1.0f : 1.0f;
+}
+
+void TextureGLES::SetStoredBottomUp() {
+  stored_bottom_up_ = true;
+}
+
+bool TextureGLES::IsStoredBottomUp() const {
+  return stored_bottom_up_;
+}
+
+// |Texture|
 void TextureGLES::SetLabel(std::string_view label) {
+  DenialLiveTextures::Labeled(this, label);
 #ifdef IMPELLER_DEBUG
   reactor_->SetDebugLabel(handle_.Get(), label);
 #endif  // IMPELLER_DEBUG
@@ -195,6 +253,7 @@ void TextureGLES::SetLabel(std::string_view label) {
 
 // |Texture|
 void TextureGLES::SetLabel(std::string_view label, std::string_view trailing) {
+  DenialLiveTextures::Labeled(this, label, trailing);
 #ifdef IMPELLER_DEBUG
   if (reactor_->CanSetDebugLabels()) {
     reactor_->SetDebugLabel(handle_.Get(),
@@ -397,6 +456,8 @@ static std::optional<GLenum> ToRenderBufferFormat(PixelFormat format) {
       return GL_RGBA8;
     case PixelFormat::kR32G32B32A32Float:
       return GL_RGBA32F;
+    case PixelFormat::kR10G10B10A2UNormInt:
+      return GL_RGB10_A2;
     case PixelFormat::kR16G16B16A16Float:
       return GL_RGBA16F;
     case PixelFormat::kS8UInt:
@@ -485,6 +546,9 @@ void TextureGLES::InitializeContentsIfNecessary() {
         return;
       }
       TRACE_EVENT0("impeller", "TexImage2DInitialization");
+      const DenialResourceAuditGLES audit(
+          DenialResourceAuditGLES::Stage::kTextureStorage,
+          static_cast<int>(desc.format), size.width, size.height);
       if (desc.type == TextureType::kTextureCube) {
         // Cubemap handles must be bound to GL_TEXTURE_CUBE_MAP and each face
         // target must be defined independently before sampling. Allocate the
@@ -561,6 +625,10 @@ void TextureGLES::InitializeContentsIfNecessary() {
       }
       gl.BindRenderbuffer(GL_RENDERBUFFER, handle.value());
       {
+        const DenialResourceAuditGLES audit(
+            DenialResourceAuditGLES::Stage::kRenderbufferStorage,
+            static_cast<int>(GetTextureDescriptor().format), size.width,
+            size.height);
         if (type_ == Type::kRenderBufferMultisampled) {
           // BEWARE: these functions are not at all equivalent! the extensions
           // are from EXT_multisampled_render_to_texture and cannot be used
@@ -614,9 +682,13 @@ bool TextureGLES::Bind() {
   const auto& gl = reactor_->GetProcTable();
 
   if (fence_.IsValid()) {
-    std::optional<GLsync> fence = reactor_->GetGLFence(fence_.Get());
+    // Wait and delete in this context, in that order. Left to the reactor,
+    // the delete could run in another context before this context's queued
+    // wait (Mesa glthread), and the wait would read a deleted sync.
+    std::optional<GLsync> fence = reactor_->TakeGLFence(fence_.Get());
     if (fence.has_value()) {
       gl.WaitSync(fence.value(), 0, GL_TIMEOUT_IGNORED);
+      gl.DeleteSync(fence.value());
     }
     fence_.Reset();
   }
@@ -882,14 +954,29 @@ const HandleGLES& TextureGLES::GetCachedFBO() const {
   return cached_fbo_.Get();
 }
 
-void TextureGLES::SetCachedFBOSubresource(uint32_t mip_level, uint32_t slice) {
-  cached_fbo_mip_level_ = mip_level;
-  cached_fbo_slice_ = slice;
+std::optional<UniqueID> TextureGLES::AttachmentName(
+    const TextureGLES* texture) {
+  return texture ? texture->handle_.Get().GetName() : std::nullopt;
 }
 
-bool TextureGLES::CachedFBOMatchesSubresource(uint32_t mip_level,
-                                              uint32_t slice) const {
-  return cached_fbo_mip_level_ == mip_level && cached_fbo_slice_ == slice;
+void TextureGLES::SetCachedFBOAttachments(uint32_t mip_level,
+                                          uint32_t slice,
+                                          const TextureGLES* depth,
+                                          const TextureGLES* stencil) {
+  cached_fbo_mip_level_ = mip_level;
+  cached_fbo_slice_ = slice;
+  cached_fbo_depth_ = AttachmentName(depth);
+  cached_fbo_stencil_ = AttachmentName(stencil);
+}
+
+bool TextureGLES::CachedFBOMatchesAttachments(
+    uint32_t mip_level,
+    uint32_t slice,
+    const TextureGLES* depth,
+    const TextureGLES* stencil) const {
+  return cached_fbo_mip_level_ == mip_level && cached_fbo_slice_ == slice &&
+         cached_fbo_depth_ == AttachmentName(depth) &&
+         cached_fbo_stencil_ == AttachmentName(stencil);
 }
 
 }  // namespace impeller

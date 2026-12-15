@@ -56,6 +56,8 @@ class RenderPass : public ResourceBinder {
   /// The debugging label to use for the command.
   virtual void SetCommandLabel(std::string_view label);
 
+  void SetCommandAuditCategory(CommandAuditCategory category);
+
   //----------------------------------------------------------------------------
   /// The reference value to use in stenciling operations. Stencil configuration
   /// is part of pipeline setup and can be read from the pipelines descriptor.
@@ -171,6 +173,10 @@ class RenderPass : public ResourceBinder {
   /// Record the currently pending command.
   virtual fml::Status Draw();
 
+  /// A draw was lost for want of a GPU resource: what the pass encodes is
+  /// incomplete. Backends that cannot lose a draw this way return false.
+  virtual bool DrawFailed() const { return false; }
+
   // |ResourceBinder|
   virtual bool BindResource(ShaderStage stage,
                             DescriptorType type,
@@ -215,6 +221,14 @@ class RenderPass : public ResourceBinder {
   /// @details    Visible for testing.
   ///
   virtual const std::vector<Command>& GetCommands() const { return commands_; }
+
+  // Visible for testing recorded geometry and shader parameter contracts.
+  const std::vector<BufferView>& GetVertexBuffersForTesting() const {
+    return vertex_buffers_;
+  }
+  const std::vector<BufferResource>& GetBoundBuffersForTesting() const {
+    return bound_buffers_;
+  }
 
   //----------------------------------------------------------------------------
   /// @brief      The sample count of the attached render target.

@@ -41,7 +41,9 @@ void ShaderMaskLayer::Preroll(PrerollContext* context) {
   AutoCache cache = AutoCache(layer_raster_cache_item_.get(), context,
                               context->state_stack.matrix());
 #endif  //  !SLIMPELLER
+  ++context->denial_paint_save_layers;
   ContainerLayer::Preroll(context);
+  --context->denial_paint_save_layers;
   // We always paint with a saveLayer (or a cached rendering),
   // so we can always apply opacity in any of those cases.
   context->renderable_state_flags = kSaveLayerRenderFlags;

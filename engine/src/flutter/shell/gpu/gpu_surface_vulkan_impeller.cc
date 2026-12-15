@@ -67,6 +67,33 @@ std::unique_ptr<SurfaceFrame> GPUSurfaceVulkanImpeller::AcquireFrame(
     impeller_context_->DisposeThreadLocalCachedResources();
   }
 
+  // Denial: the compositor's backing stores receive every output frame. The
+  // root frame only carries the raster pass and its damage to the embedder,
+  // as the OpenGL root surface does with FBO 0. Must run before the
+  // !render_to_surface_ no-op frame below so DenialBeginFrame/DenialPresent
+  // still run when an external view embedder is installed.
+  if (delegate_ != nullptr && delegate_->DenialCarriesFrames()) {
+    if (size.IsEmpty()) {
+      FML_LOG(ERROR) << "Vulkan surface was asked for an empty frame.";
+      return nullptr;
+    }
+    if (!delegate_->DenialBeginFrame()) {
+      return nullptr;
+    }
+    auto submit = [delegate = delegate_,
+                   size](const SurfaceFrame& surface_frame) -> bool {
+      const std::optional<DlRegion> full = DlRegion(DlIRect::MakeSize(size));
+      const auto& info = surface_frame.submit_info();
+      return delegate->DenialPresent(
+          info.frame_damage.has_value() ? info.frame_damage : full,
+          info.buffer_damage.has_value() ? info.buffer_damage : full);
+    };
+    return std::make_unique<SurfaceFrame>(
+        nullptr, SurfaceFrame::FramebufferInfo{.supports_readback = true},
+        [](const SurfaceFrame&, DlCanvas*) { return true; }, std::move(submit),
+        size, nullptr, /*display_list_fallback=*/true);
+  }
+
   // Nothing to acquire or present when an external view embedder owns
   // presentation: the compositor presents the layers. Without this the engine
   // presents an unrendered root image after every composited frame, which on a

@@ -45,10 +45,28 @@ class SceneBuilder : public RefCountedDartWrappable<SceneBuilder> {
   void pushTransform(Dart_Handle layer_handle,
                      tonic::Float64List& matrix4,
                      const fml::RefPtr<EngineLayer>& old_layer);
+  void pushWindowSurface(Dart_Handle layer_handle,
+                         Dart_Handle geometry,
+                         Dart_Handle backdrop,
+                         int64_t texture_id,
+                         int64_t frame_color,
+                         int sampling,
+                         const fml::RefPtr<EngineLayer>& old_layer);
+  void pushFrozenGlass(Dart_Handle layer_handle,
+                       Dart_Handle geometry,
+                       Dart_Handle glass,
+                       Dart_Handle frost,
+                       const fml::RefPtr<EngineLayer>& old_layer);
   void pushOffset(Dart_Handle layer_handle,
                   double dx,
                   double dy,
                   const fml::RefPtr<EngineLayer>& old_layer);
+  void pushOutputRelativeTransform(Dart_Handle layer_handle,
+                                   double offset_factor_x,
+                                   double offset_factor_y,
+                                   double fallback_width,
+                                   double fallback_height,
+                                   const fml::RefPtr<EngineLayer>& old_layer);
   void pushClipRect(Dart_Handle layer_handle,
                     double left,
                     double right,

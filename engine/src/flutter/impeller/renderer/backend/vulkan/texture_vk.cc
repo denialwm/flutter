@@ -4,6 +4,7 @@
 
 #include "impeller/renderer/backend/vulkan/texture_vk.h"
 
+#include "impeller/core/denial_live_textures.h"
 #include "impeller/core/formats.h"
 #include "impeller/core/texture_descriptor.h"
 #include "impeller/renderer/backend/vulkan/command_buffer_vk.h"
@@ -25,6 +26,7 @@ TextureVK::TextureVK(std::weak_ptr<Context> context,
 TextureVK::~TextureVK() = default;
 
 void TextureVK::SetLabel(std::string_view label) {
+  DenialLiveTextures::Labeled(source_.get(), label);
 #ifdef IMPELLER_DEBUG
   if (!has_validation_layers_) {
     return;
@@ -40,6 +42,7 @@ void TextureVK::SetLabel(std::string_view label) {
 }
 
 void TextureVK::SetLabel(std::string_view label, std::string_view trailing) {
+  DenialLiveTextures::Labeled(source_.get(), label, trailing);
 #ifdef IMPELLER_DEBUG
   auto context = context_.lock();
   if (!context) {

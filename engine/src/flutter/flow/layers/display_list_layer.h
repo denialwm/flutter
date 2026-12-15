@@ -55,8 +55,12 @@ class DisplayListLayer : public Layer {
 
   DlPoint offset_;
   DlRect bounds_;
+  const bool is_complex_;
+  const bool will_change_;
 
   sk_sp<DisplayList> display_list_;
+  int64_t denial_cut_ = -1;
+  int64_t denial_after_cut_ = -1;
 
   static bool Compare(DiffContext::Statistics& statistics,
                       const DisplayListLayer* l1,

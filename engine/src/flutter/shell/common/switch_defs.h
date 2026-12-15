@@ -245,6 +245,14 @@ DEF_SWITCH(kEnableImpeller,
            "enable-impeller",
            "Enable the Impeller renderer on supported platforms. Ignored if "
            "Impeller is not supported on the platform.")
+DEF_SWITCH(kDenialGLFBOZeroIsNoTarget,
+           "denial-gl-fbo-zero-is-no-target",
+           "Treat FBO 0 as an explicit no-target response for Denial's "
+           "rotating direct-scanout atlas.")
+DEF_SWITCH(kDenialFloatColor,
+           "denial-float-color",
+           "Make Impeller's offscreen render targets half float so content "
+           "brighter than SDR white survives layers and filters.")
 DEF_SWITCH(kImpellerBackend,
            "impeller-backend",
            "Requests a particular Impeller backend on platforms that support "

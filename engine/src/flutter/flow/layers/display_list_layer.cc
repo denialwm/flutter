@@ -12,13 +12,21 @@
 #include "flutter/flow/raster_cache.h"
 #include "flutter/flow/raster_cache_util.h"
 
+#ifdef IMPELLER_SUPPORTS_RENDERING
+#include "flutter/impeller/display_list/aiks_context.h"
+#include "flutter/impeller/display_list/static_picture_cache.h"
+#endif
+
 namespace flutter {
 
 DisplayListLayer::DisplayListLayer(const DlPoint& offset,
                                    sk_sp<DisplayList> display_list,
                                    bool is_complex,
                                    bool will_change)
-    : offset_(offset), display_list_(std::move(display_list)) {
+    : offset_(offset),
+      is_complex_(is_complex),
+      will_change_(will_change),
+      display_list_(std::move(display_list)) {
   if (display_list_) {
     bounds_ = display_list_->GetBounds().Shift(offset_.x, offset_.y);
 #if !SLIMPELLER
@@ -95,6 +103,30 @@ bool DisplayListLayer::Compare(DiffContext::Statistics& statistics,
 
 void DisplayListLayer::Preroll(PrerollContext* context) {
   DisplayList* disp_list = display_list();
+  denial_cut_ = -1;
+  denial_after_cut_ = -1;
+  if (disp_list && context->view_embedder &&
+      context->view_embedder->DenialLayeredComposition() &&
+      !bounds_.IsEmpty() && !context->state_stack.painting_is_nop() &&
+      !context->state_stack.content_culled(bounds_)) {
+    const DlRect device_bounds =
+        bounds_.TransformAndClipBounds(context->state_stack.matrix());
+    const bool clean =
+        !context->state_stack.has_active_save_layer() &&
+        context->denial_paint_save_layers == 0 &&
+        context->state_stack.outstanding_opacity() == SK_Scalar1 &&
+        !context->state_stack.outstanding_color_filter() &&
+        !context->state_stack.outstanding_image_filter() &&
+        !disp_list->root_has_backdrop_filter() &&
+        !disp_list->root_is_unbounded() &&
+        disp_list->max_root_blend_mode() == DlBlendMode::kSrcOver;
+    denial_cut_ = context->view_embedder->DenialMaybeBreakSlice(
+        device_bounds, clean, context->state_stack.stack_depth(),
+        &denial_after_cut_);
+    if (denial_cut_ >= 0) {
+      context->has_texture_layer = true;
+    }
+  }
 
 #if !SLIMPELLER
   AutoCache cache = AutoCache(display_list_raster_cache_item_.get(), context,
@@ -110,28 +142,53 @@ void DisplayListLayer::Paint(PaintContext& context) const {
   FML_DCHECK(display_list_);
   FML_DCHECK(needs_painting(context));
 
-  auto mutator = context.state_stack.save();
-  mutator.translate(offset_.x, offset_.y);
+  auto switch_cut = [&](int64_t cut_id) {
+    if (cut_id >= 0 && context.view_embedder) {
+      DlCanvas* canvas = context.view_embedder->CompositeEmbeddedView(cut_id);
+      context.canvas = canvas;
+      context.state_stack.set_delegate(canvas);
+    }
+  };
 
+  switch_cut(denial_cut_);
+
+  {
+    auto mutator = context.state_stack.save();
+    mutator.translate(offset_.x, offset_.y);
+
+    bool drew_from_cache = false;
 #if !SLIMPELLER
-  if (context.raster_cache) {
-    // Always apply the integral transform in the presence of a raster cache
-    // whether or not we successfully draw from the cache
-    mutator.integralTransform();
+    if (context.raster_cache) {
+      // Always apply the integral transform in the presence of a raster cache
+      // whether or not we successfully draw from the cache
+      mutator.integralTransform();
 
-    if (display_list_raster_cache_item_) {
-      DlPaint paint;
-      if (display_list_raster_cache_item_->Draw(
-              context, context.state_stack.fill(paint))) {
-        TRACE_EVENT_INSTANT0("flutter", "raster cache hit");
-        return;
+      if (display_list_raster_cache_item_) {
+        DlPaint paint;
+        if (display_list_raster_cache_item_->Draw(
+                context, context.state_stack.fill(paint))) {
+          TRACE_EVENT_INSTANT0("flutter", "raster cache hit");
+          drew_from_cache = true;
+        }
       }
     }
-  }
 #endif  //  !SLIMPELLER
 
-  DlScalar opacity = context.state_stack.outstanding_opacity();
-  context.canvas->DrawDisplayList(display_list_, opacity);
+    if (!drew_from_cache) {
+      DlScalar opacity = context.state_stack.outstanding_opacity();
+#ifdef IMPELLER_SUPPORTS_RENDERING
+      // Impeller draws the picture from its static picture cache where it
+      // replays it: only there is the pass it lands in known.
+      if (is_complex_ && !will_change_ && context.impeller_enabled &&
+          context.aiks_context) {
+        context.aiks_context->GetStaticPictureCache().Request(display_list_);
+      }
+#endif
+      context.canvas->DrawDisplayList(display_list_, opacity);
+    }
+  }
+
+  switch_cut(denial_after_cut_);
 }
 
 }  // namespace flutter

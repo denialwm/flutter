@@ -16,6 +16,12 @@ impeller_shaders("entity_shaders") {
   shaders = [
     "shaders/blending/advanced_blend.vert",
     "shaders/blending/advanced_blend.frag",
+    "shaders/backdrop_surface_composite.frag",
+    "shaders/backdrop_surface_composite_texture.frag",
+    "shaders/backdrop_surface_composite.vert",
+    "shaders/window_surface.vert",
+    "shaders/window_surface.frag",
+    "shaders/window_surface_texture.frag",
     "shaders/circle.frag",
     "shaders/circle.vert",
     "shaders/complex_rse.frag",
@@ -60,6 +66,8 @@ impeller_shaders("entity_shaders") {
     "shaders/filters/filter_position.vert",
     "shaders/filters/filter_position_uv.vert",
     "shaders/filters/gaussian.frag",
+    "shaders/filters/glass.frag",
+    "shaders/filters/glass.vert",
     "shaders/filters/yuv_to_rgb_filter.frag",
     "shaders/filters/srgb_to_linear_filter.frag",
     "shaders/filters/linear_to_srgb_filter.frag",
@@ -120,6 +128,8 @@ impeller_component("entity") {
     "contents/anonymous_contents.h",
     "contents/atlas_contents.cc",
     "contents/atlas_contents.h",
+    "contents/backdrop_surface_contents.cc",
+    "contents/backdrop_surface_contents.h",
     "contents/circle_contents.cc",
     "contents/circle_contents.h",
     "contents/clip_contents.cc",
@@ -136,6 +146,8 @@ impeller_component("entity") {
     "contents/contents.h",
     "contents/filters/blend_filter_contents.cc",
     "contents/filters/blend_filter_contents.h",
+    "contents/filters/blur_workspace.cc",
+    "contents/filters/blur_workspace.h",
     "contents/filters/border_mask_blur_filter_contents.cc",
     "contents/filters/border_mask_blur_filter_contents.h",
     "contents/filters/color_filter_contents.cc",
@@ -146,6 +158,8 @@ impeller_component("entity") {
     "contents/filters/filter_contents.h",
     "contents/filters/gaussian_blur_filter_contents.cc",
     "contents/filters/gaussian_blur_filter_contents.h",
+    "contents/filters/glass_filter_contents.cc",
+    "contents/filters/glass_filter_contents.h",
     "contents/filters/inputs/contents_filter_input.cc",
     "contents/filters/inputs/contents_filter_input.h",
     "contents/filters/inputs/filter_contents_filter_input.cc",
@@ -172,6 +186,8 @@ impeller_component("entity") {
     "contents/filters/yuv_to_rgb_filter_contents.h",
     "contents/framebuffer_blend_contents.cc",
     "contents/framebuffer_blend_contents.h",
+    "contents/glass_material_sheet.cc",
+    "contents/glass_material_sheet.h",
     "contents/gradient_generator.cc",
     "contents/gradient_generator.h",
     "contents/linear_gradient_contents.cc",
@@ -209,6 +225,8 @@ impeller_component("entity") {
     "contents/uber_sdf_parameters.h",
     "contents/vertices_contents.cc",
     "contents/vertices_contents.h",
+    "contents/window_surface_contents.cc",
+    "contents/window_surface_contents.h",
     "draw_order_resolver.cc",
     "draw_order_resolver.h",
     "entity.cc",
@@ -283,6 +301,19 @@ impeller_component("entity_test_helpers") {
   deps = [ ":entity" ]
 }
 
+# Geometry and source-coverage checks only; no playground or GPU rendering.
+impeller_component("glass_filter_unittests") {
+  target_type = "executable"
+  testonly = true
+  sources = [ "contents/filters/glass_filter_contents_unittests.cc" ]
+  deps = [
+    ":entity",
+    "../geometry:geometry_asserts",
+    "//flutter/testing",
+    "//flutter/third_party/googletest:gtest_main",
+  ]
+}
+
 impeller_component("entity_unittests") {
   testonly = true
 
@@ -290,6 +321,7 @@ impeller_component("entity_unittests") {
     "clip_stack_unittests.cc",
     "contents/filters/blend_filter_contents_unittests.cc",
     "contents/filters/gaussian_blur_filter_contents_unittests.cc",
+    "contents/filters/glass_filter_contents_unittests.cc",
     "contents/filters/inputs/filter_input_unittests.cc",
     "contents/filters/matrix_filter_contents_unittests.cc",
     "contents/filters/morphology_filter_contents_unittests.cc",

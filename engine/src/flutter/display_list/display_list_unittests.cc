@@ -1242,10 +1242,21 @@ TEST_F(DisplayListTest, SingleOpsMightSupportGroupOpacityBlendMode) {
   }
   RUN_TESTS2(canvas.DrawText(DlTextSkia::Make(GetTestTextBlob(1)), 0, 0, paint);
              , false);
+  RUN_TESTS(
+      canvas.DrawText(DlTextSkia::Make(GetTestTextBlob("1")), 0, 0, paint););
+  {
+    DisplayListBuilder builder;
+    DlPaint blurred;
+    blurred.setMaskFilter(DlBlurMaskFilter::Make(DlBlurStyle::kNormal, 2.0f));
+    builder.DrawText(DlTextSkia::Make(GetTestTextBlob("1")), 0, 0, blurred);
+    EXPECT_FALSE(builder.Build()->can_apply_group_opacity());
+  }
 #if IMPELLER_SUPPORTS_RENDERING
   RUN_TESTS2(
       canvas.DrawText(DlTextImpeller::Make(GetTestTextFrame(1)), 0, 0, paint);
       , false);
+  RUN_TESTS(canvas.DrawText(DlTextImpeller::MakeFromBlob(GetTestTextBlob("1")),
+                            0, 0, paint););
 #endif
   RUN_TESTS2(canvas.DrawShadow(kTestPath1, DlColor::kBlack(), 1.0, false, 1.0);
              , false);
@@ -1518,6 +1529,38 @@ TEST_F(DisplayListTest, SaveLayerNoAttributesInheritsOpacity) {
   DisplayListBuilder builder;
   builder.SaveLayer(std::nullopt, nullptr);
   builder.DrawRect(DlRect::MakeLTRB(10, 10, 20, 20), DlPaint());
+  builder.Restore();
+
+  builder.Build()->Dispatch(expector);
+  EXPECT_TRUE(expector.all_expectations_checked());
+}
+
+TEST_F(DisplayListTest, BackdropTextureContentIsSingleSampleCompatible) {
+  SAVE_LAYER_EXPECTOR(expector);
+  expector.addExpectation([](const SaveLayerOptions& options) {
+    return options.content_is_single_sample_compatible();
+  });
+
+  DisplayListBuilder builder;
+  builder.SaveLayer(std::nullopt, nullptr, &kTestBlurImageFilter1);
+  auto image = MakeTestImage(100, 100, 5);
+  builder.DrawImageRect(image, DlRect::MakeWH(100, 100),
+                        DlImageSampling::kLinear);
+  builder.Restore();
+
+  builder.Build()->Dispatch(expector);
+  EXPECT_TRUE(expector.all_expectations_checked());
+}
+
+TEST_F(DisplayListTest, BackdropGeometryContentKeepsMultisampling) {
+  SAVE_LAYER_EXPECTOR(expector);
+  expector.addExpectation([](const SaveLayerOptions& options) {
+    return !options.content_is_single_sample_compatible();
+  });
+
+  DisplayListBuilder builder;
+  builder.SaveLayer(std::nullopt, nullptr, &kTestBlurImageFilter1);
+  builder.DrawRect(DlRect::MakeWH(100, 100), DlPaint());
   builder.Restore();
 
   builder.Build()->Dispatch(expector);

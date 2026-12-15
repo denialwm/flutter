@@ -99,6 +99,11 @@ class ReactorGLES {
   ///
   ~ReactorGLES();
 
+  /// Deletes every tracked GL object while a worker context is current and
+  /// prevents any later work from entering the reactor. Safe to call more than
+  /// once during context teardown.
+  bool Shutdown();
+
   //----------------------------------------------------------------------------
   /// @brief      If this is a valid reactor. Invalid reactors must be discarded
   ///             immediately.
@@ -158,6 +163,18 @@ class ReactorGLES {
   std::optional<GLuint> GetGLHandle(const HandleGLES& handle) const;
 
   std::optional<GLsync> GetGLFence(const HandleGLES& handle) const;
+
+  //----------------------------------------------------------------------------
+  /// @brief      Takes the fence out of a fence handle, so collecting the
+  ///             handle later deletes nothing. The caller deletes the fence
+  ///             in its own context, after the commands that use it.
+  ///
+  ///             With Mesa's glthread, every context queues its commands
+  ///             for a worker thread. A fence waited on here and deleted when
+  ///             another context reacts can be deleted before this context's
+  ///             queued glWaitSync runs, which then reads a deleted sync.
+  ///
+  std::optional<GLsync> TakeGLFence(const HandleGLES& handle);
 
   //----------------------------------------------------------------------------
   /// @brief      Create a reactor handle.

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdlib>
 #include <string>
 
 #include "impeller/base/strings.h"
@@ -91,7 +92,14 @@ static bool MaliDriverNeedsTextureUploadRebind(const std::string& version) {
   return release >= 17 && release < 24;
 }
 
-CapabilitiesGLES::CapabilitiesGLES(const ProcTableGLES& gl) {
+// https://registry.khronos.org/OpenGL/extensions/EXT/EXT_color_buffer_half_float.txt
+static const constexpr char* kColorBufferHalfFloatExt =
+    "GL_EXT_color_buffer_half_float";
+
+// https://registry.khronos.org/OpenGL/extensions/EXT/EXT_color_buffer_float.txt
+static const constexpr char* kColorBufferFloatExt = "GL_EXT_color_buffer_float";
+
+CapabilitiesGLES::CapabilitiesGLES(const ProcTableGLES& gl, bool float_color) {
   {
     GLint value = 0;
     gl.GetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &value);
@@ -184,6 +192,14 @@ CapabilitiesGLES::CapabilitiesGLES(const ProcTableGLES& gl) {
 
   supports_framebuffer_fetch_ = desc->HasExtension(kFramebufferFetchExt);
 
+  supports_half_float_color_attachments_ =
+      !desc->IsES() || desc->GetGlVersion().IsAtLeast(Version(3, 2)) ||
+      desc->HasExtension(kColorBufferHalfFloatExt) ||
+      desc->HasExtension(kColorBufferFloatExt);
+  if (float_color && supports_half_float_color_attachments_) {
+    default_color_format_ = PixelFormat::kR16G16B16A16Float;
+  }
+
   if (desc->HasExtension(kTextureBorderClampExt) ||
       desc->HasExtension(kNvidiaTextureBorderClampExt)) {
     supports_decal_sampler_address_mode_ = true;
@@ -193,8 +209,25 @@ CapabilitiesGLES::CapabilitiesGLES(const ProcTableGLES& gl) {
     supports_32bit_primitive_indices_ = true;
   }
 
+  const char* implicit_msaa_value = std::getenv("DENIA_GLES_IMPLICIT_MSAA");
+  const bool request_implicit_msaa = implicit_msaa_value &&
+                                     implicit_msaa_value[0] == '1' &&
+                                     implicit_msaa_value[1] == '\0';
   if (desc->HasExtension(kMultisampledRenderToTextureExt)) {
-    supports_implicit_msaa_ = true;
+    // GLES 3 can use core multisample renderbuffers and explicit resolves.
+    // Keep the extension path only for GLES 2, where those APIs are absent.
+    supports_implicit_msaa_ = desc->GetGlVersion().major_version < 3;
+
+    // Keep the existing default, but allow a controlled return to the
+    // upstream render-to-texture path on GLES 3 implementations that advertise
+    // both extensions and resolve their entry points. Sample count stays 4x.
+    if (request_implicit_msaa && desc->IsES() &&
+        desc->GetGlVersion().major_version >= 3 &&
+        desc->HasExtension(kMultisampledRenderToTexture2Ext) &&
+        gl.FramebufferTexture2DMultisampleEXT.IsAvailable() &&
+        gl.RenderbufferStorageMultisampleEXT.IsAvailable()) {
+      supports_implicit_msaa_ = true;
+    }
 
     if (desc->HasExtension(kMultisampledRenderToTexture2Ext)) {
       // We hard-code 4x MSAA, so let's make sure it's supported.
@@ -263,6 +296,17 @@ CapabilitiesGLES::CapabilitiesGLES(const ProcTableGLES& gl) {
     // The extension guarantees a maximum of at least 2. The limit is a float
     // but is always an integer in practice, so floor it.
     max_sampler_anisotropy_ = static_cast<uint32_t>(std::max(value, 2.0f));
+  }
+
+  if (implicit_msaa_value) {
+    FML_LOG(IMPORTANT) << "DENIA_GLES_MSAA requested_implicit="
+                       << request_implicit_msaa
+                       << " implicit=" << supports_implicit_msaa_
+                       << " offscreen_4x=" << supports_offscreen_msaa_
+                       << " render_to_texture="
+                       << desc->HasExtension(kMultisampledRenderToTextureExt)
+                       << " render_to_texture2="
+                       << desc->HasExtension(kMultisampledRenderToTexture2Ext);
   }
 }
 
@@ -350,7 +394,11 @@ bool CapabilitiesGLES::SupportsTriangleFan() const {
 }
 
 PixelFormat CapabilitiesGLES::GetDefaultColorFormat() const {
-  return PixelFormat::kR8G8B8A8UNormInt;
+  return default_color_format_;
+}
+
+bool CapabilitiesGLES::SupportsHalfFloatColorAttachments() const {
+  return supports_half_float_color_attachments_;
 }
 
 PixelFormat CapabilitiesGLES::GetDefaultStencilFormat() const {

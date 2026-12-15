@@ -24,7 +24,9 @@ namespace flutter {
 
 // An enumerated type for the supported ImageFilter operations.
 enum class DlImageFilterType {
+  kWindowSurface,
   kBlur,
+  kGlass,
   kDilate,
   kErode,
   kMatrix,
@@ -35,6 +37,8 @@ enum class DlImageFilterType {
 };
 
 class DlBlurImageFilter;
+class DlWindowSurfaceFilter;
+class DlGlassImageFilter;
 class DlDilateImageFilter;
 class DlErodeImageFilter;
 class DlMatrixImageFilter;
@@ -80,6 +84,17 @@ class DlImageFilter : public DlAttribute<DlImageFilter, DlImageFilterType> {
   // Return a DlBlurImageFilter pointer to this object iff it is a Blur
   // type of ImageFilter, otherwise return nullptr.
   virtual const DlBlurImageFilter* asBlur() const { return nullptr; }
+
+  virtual const DlGlassImageFilter* asGlass() const { return nullptr; }
+  virtual const DlWindowSurfaceFilter* asWindowSurface() const {
+    return nullptr;
+  }
+
+  // Denial's alpha-threshold filters are window materials. When used as an
+  // ungrouped backdrop, their source is the window's pixel rectangle with
+  // clamp-to-edge sampling, not an expanded region of the desktop. Ordinary
+  // image filters and explicitly shared backdrop inputs keep their semantics.
+  bool is_window_backdrop() const;
 
   // Return a DlDilateImageFilter pointer to this object iff it is a Dilate
   // type of ImageFilter, otherwise return nullptr.

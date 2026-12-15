@@ -132,6 +132,8 @@ bool TiledTextureContents::Render(const ContentContext& renderer,
     return true;
   }
 
+  pass.SetCommandAuditCategory(CommandAuditCategory::kTiledTexture);
+
   VS::FrameInfo frame_info;
   frame_info.uv_transform =
       Rect::MakeSize(texture_size).GetNormalizingTransform() *
@@ -230,7 +232,10 @@ std::optional<Snapshot> TiledTextureContents::RenderToSnapshot(
     return std::nullopt;
   }
   std::optional<Rect> geometry_coverage = GetGeometry()->GetCoverage({});
-  if (GetInverseEffectTransform().IsIdentity() &&
+  // A snapshot's readers sample a 2D texture: an external one is drawn first.
+  if (texture_->GetTextureDescriptor().type !=
+          TextureType::kTextureExternalOES &&
+      GetInverseEffectTransform().IsIdentity() &&
       GetGeometry()->IsAxisAlignedRect() &&
       (!geometry_coverage.has_value() ||
        Rect::MakeSize(texture_->GetSize())

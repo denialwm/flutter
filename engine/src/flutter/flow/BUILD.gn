@@ -11,6 +11,17 @@ if (is_fuchsia) {
   import("//flutter/tools/fuchsia/gn-sdk/src/gn_configs.gni")
 }
 
+# Headless release-path damage/cache tests; no Skia canvas test harness.
+executable("window_damage_unittests") {
+  testonly = true
+  sources = [ "compositor_context_unittests.cc" ]
+  deps = [
+    ":flow",
+    "$dart_src/runtime:libdart_jit",
+    "//flutter/third_party/googletest:gtest_main",
+  ]
+}
+
 source_set("flow") {
   sources = [
     "compositor_context.cc",
@@ -42,6 +53,8 @@ source_set("flow") {
     "layers/display_list_layer.h",
     "layers/display_list_raster_cache_item.cc",
     "layers/display_list_raster_cache_item.h",
+    "layers/frozen_glass_layer.cc",
+    "layers/frozen_glass_layer.h",
     "layers/image_filter_layer.cc",
     "layers/image_filter_layer.h",
     "layers/layer.cc",
@@ -66,6 +79,8 @@ source_set("flow") {
     "layers/texture_layer.h",
     "layers/transform_layer.cc",
     "layers/transform_layer.h",
+    "layers/window_surface_layer.cc",
+    "layers/window_surface_layer.h",
     "paint_region.cc",
     "paint_region.h",
     "paint_utils.cc",
@@ -86,6 +101,7 @@ source_set("flow") {
     "surface.h",
     "surface_frame.cc",
     "surface_frame.h",
+    "texture_damage.h",
     "view_slicer.cc",
     "view_slicer.h",
   ]
@@ -150,6 +166,7 @@ if (enable_unittests) {
     testonly = true
 
     sources = [
+      "compositor_context_unittests.cc",
       "diff_context_unittests.cc",
       "embedded_view_params_unittests.cc",
       "flow_run_all_unittests.cc",

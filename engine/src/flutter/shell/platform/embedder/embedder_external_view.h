@@ -104,7 +104,18 @@ class EmbedderExternalView {
 
   void Render(DlCanvas& dl_canvas, bool clear_surface);
 
+  bool Render(const EmbedderRenderTarget& render_target,
+              bool clear_surface = true,
+              bool clear_impeller_surface = false);
+
   const DlRegion& GetDlRegion() const;
+
+  // The recorded slice, for Denial layered composition retention.
+  const sk_sp<DisplayList>& GetDisplayList() const;
+
+  // Records the slice without the rtree behind GetDlRegion(), which then
+  // returns the recorded bounds. Only before anything is recorded.
+  void RecordWithoutRegion();
 
  private:
   // End the recording of the slice.

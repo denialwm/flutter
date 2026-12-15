@@ -5,6 +5,7 @@
 #ifndef FLUTTER_IMPELLER_ENTITY_CONTENTS_CONTENT_CONTEXT_H_
 #define FLUTTER_IMPELLER_ENTITY_CONTENTS_CONTENT_CONTEXT_H_
 
+#include <atomic>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -19,15 +20,19 @@
 #include "impeller/core/host_buffer.h"
 #include "impeller/entity/contents/text_shadow_cache.h"
 #include "impeller/geometry/color.h"
+#include "impeller/geometry/rect.h"
 #include "impeller/renderer/capabilities.h"
 #include "impeller/renderer/command_buffer.h"
 #include "impeller/renderer/pipeline.h"
 #include "impeller/renderer/pipeline_descriptor.h"
 #include "impeller/renderer/render_target.h"
+#include "impeller/renderer/snapshot.h"
 #include "impeller/typographer/lazy_glyph_atlas.h"
 #include "impeller/typographer/typographer_context.h"
 
 namespace impeller {
+class BackdropSnapshotPins;
+
 /// Pipeline state configuration.
 ///
 /// Each unique combination of these options requires a different pipeline state
@@ -119,6 +124,9 @@ enum ConicalKind {
 
 class Tessellator;
 class RenderTargetCache;
+class GlassMaterialSheet;
+class BlurWorkspace;
+class StaticPictureCache;
 
 class ContentContext {
  public:
@@ -126,6 +134,16 @@ class ContentContext {
       std::shared_ptr<Context> context,
       std::shared_ptr<TypographerContext> typographer_context,
       std::shared_ptr<RenderTargetAllocator> render_target_allocator = nullptr);
+
+  // Denial: render passes that could not be created, encoded or submitted.
+  // Their draws are lost, so a caller that publishes what it rendered
+  // compares the count before and after (a nested pass fails silently).
+  void RecordPassFailure() const {
+    pass_failures_.fetch_add(1, std::memory_order_relaxed);
+  }
+  uint64_t GetPassFailures() const {
+    return pass_failures_.load(std::memory_order_relaxed);
+  }
 
   ~ContentContext();
 
@@ -183,6 +201,7 @@ class ContentContext {
   PipelineRef GetFramebufferBlendScreenPipeline(ContentContextOptions opts) const;
   PipelineRef GetFramebufferBlendSoftLightPipeline(ContentContextOptions opts) const;
   PipelineRef GetGaussianBlurPipeline(ContentContextOptions opts) const;
+  PipelineRef GetGlassPipeline(ContentContextOptions opts) const;
   PipelineRef GetGlyphAtlasPipeline(ContentContextOptions opts) const;
   PipelineRef GetLinearGradientFillPipeline(ContentContextOptions opts) const;
   PipelineRef GetLinearGradientSSBOFillPipeline(ContentContextOptions opts) const;
@@ -218,6 +237,10 @@ class ContentContext {
   PipelineRef GetComplexRSEPipeline(ContentContextOptions opts) const;
 #ifdef IMPELLER_ENABLE_OPENGLES
 #if !defined(FML_OS_EMSCRIPTEN)
+  PipelineRef GetBackdropSurfaceCompositePipeline(ContentContextOptions opts) const;
+  PipelineRef GetWindowSurfacePipeline(ContentContextOptions opts) const;
+  PipelineRef GetWindowSurfaceTexturePipeline(ContentContextOptions opts) const;
+  PipelineRef GetBackdropSurfaceCompositeTexturePipeline(ContentContextOptions opts) const;
   PipelineRef GetTiledTextureExternalPipeline(ContentContextOptions opts) const;
   PipelineRef GetTiledTextureUvExternalPipeline(ContentContextOptions opts) const;
 #endif
@@ -261,6 +284,14 @@ class ContentContext {
   const std::shared_ptr<RenderTargetAllocator>& GetRenderTargetCache() const {
     return render_target_cache_;
   }
+
+  /// The persistent target that window glass materials render into.
+  GlassMaterialSheet& GetGlassMaterialSheet() const {
+    return *glass_material_sheet_;
+  }
+
+  /// The persistent targets of blurs whose result is consumed immediately.
+  BlurWorkspace& GetBlurWorkspace() const { return *blur_workspace_; }
 
   /// RuntimeEffect pipelines must be obtained via this method to avoid
   /// re-creating them every frame.
@@ -326,6 +357,46 @@ class ContentContext {
 
   TextShadowCache& GetTextShadowCache() const { return *text_shadow_cache_; }
 
+  // Backdrop snapshots are semantic, cross-frame cache entries. Their keys
+  // are versioned by Flutter's ordered layer diff, so a hit means the pixels
+  // sampled below the filter are unchanged even if its child repaints.
+  std::optional<Snapshot> GetCachedBackdropSnapshot(int64_t key);
+  // New families wait for a repeated version before materializing. A family
+  // whose previous snapshot was actually reused refreshes on the first changed
+  // frame, avoiding a second filter evaluation just to populate the cache.
+  // Calling this also retires older cached generations of the same family.
+  bool ShouldMaterializeBackdropSnapshot(int64_t key);
+  // Called only after rendering accepts the snapshot's coverage. Merely finding
+  // or pinning a snapshot does not establish that caching saved any work.
+  void RecordBackdropSnapshotReuse(int64_t key);
+  void CacheBackdropSnapshot(int64_t key, const Snapshot& snapshot);
+  // A replay failed: snapshots it cached may never have been rendered.
+  void DropBackdropSnapshots();
+  // Flutter supplies the lifetime of a versioned layer family. The weak
+  // owner observes all retained view trees without keeping a layer alive.
+  void RegisterBackdropSnapshotOwner(int64_t key, std::weak_ptr<void> owner);
+  void PruneExpiredBackdropSnapshots();
+
+  // The bounds, in render target pixels, of the damage that the next
+  // onscreen frame repaints, or none when it repaints the whole target. The
+  // canvas clip that limits a partial repaint to its damage changes size with
+  // every frame, so it does not limit the size its layers can reach.
+  void SetFrameRepaintBounds(std::optional<Rect> bounds) {
+    frame_repaint_bounds_ = bounds;
+  }
+  std::optional<Rect> GetFrameRepaintBounds() const {
+    return frame_repaint_bounds_;
+  }
+
+  // The cache that draws static pictures as images where a nested
+  // DisplayList is replayed (AiksContext owns it). None draws them live.
+  void SetStaticPictureCache(StaticPictureCache* cache) {
+    static_picture_cache_ = cache;
+  }
+  StaticPictureCache* GetStaticPictureCache() const {
+    return static_picture_cache_;
+  }
+
  protected:
   // Visible for testing.
   void SetTransientsIndexesBuffer(std::shared_ptr<HostBuffer> host_buffer) {
@@ -338,6 +409,7 @@ class ContentContext {
   }
 
  private:
+  mutable std::atomic<uint64_t> pass_failures_ = 0;
   std::shared_ptr<Context> context_;
   std::shared_ptr<LazyGlyphAtlas> lazy_glyph_atlas_;
 
@@ -385,14 +457,65 @@ class ContentContext {
   std::shared_ptr<HostBuffer> indexes_host_buffer_;
   std::shared_ptr<Texture> empty_texture_;
   std::unique_ptr<TextShadowCache> text_shadow_cache_;
+  std::unique_ptr<GlassMaterialSheet> glass_material_sheet_;
+  std::unique_ptr<BlurWorkspace> blur_workspace_;
 
   bool is_texture_caching_enabled_ = false;
   mutable std::unordered_map<const flutter::DlImage*, std::shared_ptr<Texture>>
       texture_cache_;
 
+  struct BackdropSnapshotCacheEntry {
+    Snapshot snapshot;
+    size_t byte_size;
+    uint64_t last_access;
+  };
+  std::unordered_map<int64_t, BackdropSnapshotCacheEntry>
+      backdrop_snapshot_cache_;
+  friend class BackdropSnapshotPins;
+  BackdropSnapshotPins* backdrop_snapshot_pins_ = nullptr;
+  std::unordered_map<uint32_t, std::weak_ptr<void>> backdrop_snapshot_owners_;
+  size_t backdrop_snapshot_cache_bytes_ = 0u;
+  uint64_t backdrop_snapshot_cache_access_ = 0u;
+  std::optional<Rect> frame_repaint_bounds_;
+  StaticPictureCache* static_picture_cache_ = nullptr;
+
+  struct BackdropSnapshotObservation {
+    int64_t key;
+    uint32_t observations;
+    uint64_t last_access;
+    bool reused = false;
+  };
+  std::unordered_map<uint32_t, BackdropSnapshotObservation>
+      backdrop_snapshot_observations_;
+  uint64_t backdrop_snapshot_observation_access_ = 0u;
+
+  void RetireOlderBackdropSnapshotGenerations(int64_t key);
+
   ContentContext(const ContentContext&) = delete;
 
   ContentContext& operator=(const ContentContext&) = delete;
+};
+
+// Reserves existing snapshots used to omit readback repair from a frame's
+// damage. Pins outlive DisplayList recording through submission, independently
+// of normal cache eviction. Nested recording scopes preserve outer pins.
+class BackdropSnapshotPins {
+ public:
+  explicit BackdropSnapshotPins(ContentContext& context,
+                                const Matrix& damage_to_snapshot = Matrix());
+  ~BackdropSnapshotPins();
+
+  bool Pin(int64_t key, const Rect& coverage);
+
+  BackdropSnapshotPins(const BackdropSnapshotPins&) = delete;
+  BackdropSnapshotPins& operator=(const BackdropSnapshotPins&) = delete;
+
+ private:
+  friend class ContentContext;
+  ContentContext& context_;
+  const Matrix damage_to_snapshot_;
+  BackdropSnapshotPins* previous_;
+  std::unordered_map<int64_t, Snapshot> snapshots_;
 };
 
 }  // namespace impeller

@@ -14,6 +14,7 @@
 #include "flutter/flow/layers/color_filter_layer.h"
 #include "flutter/flow/layers/container_layer.h"
 #include "flutter/flow/layers/display_list_layer.h"
+#include "flutter/flow/layers/frozen_glass_layer.h"
 #include "flutter/flow/layers/image_filter_layer.h"
 #include "flutter/flow/layers/layer.h"
 #include "flutter/flow/layers/opacity_layer.h"
@@ -22,9 +23,11 @@
 #include "flutter/flow/layers/shader_mask_layer.h"
 #include "flutter/flow/layers/texture_layer.h"
 #include "flutter/flow/layers/transform_layer.h"
+#include "flutter/flow/layers/window_surface_layer.h"
 #include "flutter/fml/build_config.h"
 #include "flutter/lib/ui/compositing/scene.h"
 #include "flutter/lib/ui/floating_point.h"
+#include "flutter/lib/ui/painting/image.h"
 #include "flutter/lib/ui/painting/matrix.h"
 #include "flutter/lib/ui/painting/shader.h"
 
@@ -55,12 +58,91 @@ void SceneBuilder::pushTransform(Dart_Handle layer_handle,
   }
 }
 
+void SceneBuilder::pushWindowSurface(
+    Dart_Handle layer_handle,
+    Dart_Handle geometry_handle,
+    Dart_Handle backdrop_handle,
+    int64_t texture_id,
+    int64_t frame_color,
+    int sampling,
+    const fml::RefPtr<EngineLayer>& old_layer) {
+  tonic::Float64List geometry(geometry_handle);
+  // NativeFieldWrapper-to-Pointer FFI conversion dereferences a null Dart
+  // object before entering C++. Carry this optional material as a Handle.
+  auto* backdrop =
+      Dart_IsNull(backdrop_handle)
+          ? nullptr
+          : tonic::DartConverter<ImageFilter*>::FromDart(backdrop_handle);
+  FML_CHECK(geometry.num_elements() == 34);
+  const auto g = [&](size_t i) { return SafeNarrow(geometry[i]); };
+  DlWindowSurfaceFilter::Style style{DlRect::MakeLTRB(g(0), g(1), g(2), g(3)),
+                                     DlRect::MakeLTRB(g(4), g(5), g(6), g(7)),
+                                     g(8), DlColor(frame_color)};
+  const DlRect material = DlRect::MakeLTRB(g(30), g(31), g(32), g(33));
+  if (material != style.content_bounds) {
+    style.material_bounds = material;
+  }
+  const auto matrix = DlMatrix::MakeColumn(
+      g(14), g(15), g(16), g(17), g(18), g(19), g(20), g(21), g(22), g(23),
+      g(24), g(25), g(26), g(27), g(28), g(29));
+  auto layer = std::make_shared<WindowSurfaceLayer>(
+      style, backdrop ? backdrop->filter(DlTileMode::kClamp) : nullptr,
+      texture_id, DlRect::MakeLTRB(g(9), g(10), g(11), g(12)), matrix,
+      ImageFilter::SamplingFromIndex(sampling), g(13));
+  geometry.Release();
+  PushLayer(layer);
+  EngineLayer::MakeRetained(layer_handle, layer);
+  if (old_layer && old_layer->Layer()) {
+    layer->AssignOldLayer(old_layer->Layer().get());
+  }
+}
+void SceneBuilder::pushFrozenGlass(Dart_Handle layer_handle,
+                                   Dart_Handle geometry_handle,
+                                   Dart_Handle glass_handle,
+                                   Dart_Handle frost_handle,
+                                   const fml::RefPtr<EngineLayer>& old_layer) {
+  tonic::Float64List geometry(geometry_handle);
+  FML_CHECK(geometry.num_elements() == 9);
+  const auto g = [&](size_t i) { return SafeNarrow(geometry[i]); };
+  auto* glass = tonic::DartConverter<ImageFilter*>::FromDart(glass_handle);
+  auto* frost = tonic::DartConverter<CanvasImage*>::FromDart(frost_handle);
+  auto layer = std::make_shared<FrozenGlassLayer>(
+      glass ? glass->filter(DlTileMode::kClamp) : nullptr,
+      frost ? frost->image() : nullptr,
+      DlRect::MakeLTRB(g(0), g(1), g(2), g(3)),
+      std::array<DlScalar, 4>{g(5), g(6), g(7), g(8)}, g(4));
+  geometry.Release();
+  PushLayer(layer);
+  EngineLayer::MakeRetained(layer_handle, layer);
+  if (old_layer && old_layer->Layer()) {
+    layer->AssignOldLayer(old_layer->Layer().get());
+  }
+}
+
 void SceneBuilder::pushOffset(Dart_Handle layer_handle,
                               double dx,
                               double dy,
                               const fml::RefPtr<EngineLayer>& old_layer) {
   DlMatrix matrix = DlMatrix::MakeTranslation({SafeNarrow(dx), SafeNarrow(dy)});
   auto layer = std::make_shared<flutter::TransformLayer>(matrix);
+  PushLayer(layer);
+  EngineLayer::MakeRetained(layer_handle, layer);
+
+  if (old_layer && old_layer->Layer()) {
+    layer->AssignOldLayer(old_layer->Layer().get());
+  }
+}
+
+void SceneBuilder::pushOutputRelativeTransform(
+    Dart_Handle layer_handle,
+    double offset_factor_x,
+    double offset_factor_y,
+    double fallback_width,
+    double fallback_height,
+    const fml::RefPtr<EngineLayer>& old_layer) {
+  auto layer = std::make_shared<flutter::OutputRelativeTransformLayer>(
+      DlPoint(SafeNarrow(offset_factor_x), SafeNarrow(offset_factor_y)),
+      DlSize(SafeNarrow(fallback_width), SafeNarrow(fallback_height)));
   PushLayer(layer);
   EngineLayer::MakeRetained(layer_handle, layer);
 

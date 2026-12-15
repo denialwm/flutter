@@ -25,17 +25,27 @@ std::optional<Rect> EntityPassClipStack::CurrentClipCoverage() const {
   return subpass_state_.back().clip_coverage.back().coverage;
 }
 
+Size EntityPassClipStack::CurrentClipReach() const {
+  const std::vector<ClipCoverageLayer>& layers =
+      subpass_state_.back().clip_coverage;
+  return layers.empty() ? ClipCoverageLayer::kUnlimitedReach
+                        : layers.back().reach;
+}
+
 bool EntityPassClipStack::HasCoverage() const {
   return !subpass_state_.back().clip_coverage.empty();
 }
 
 void EntityPassClipStack::PushSubpass(std::optional<Rect> subpass_coverage,
-                                      size_t clip_height) {
+                                      size_t clip_height,
+                                      std::optional<Size> reach) {
+  const Size subpass_reach = reach.value_or(CurrentClipReach());
   subpass_state_.push_back(SubpassState{
       .clip_coverage =
           {
               ClipCoverageLayer{.coverage = subpass_coverage,
-                                .clip_height = clip_height},
+                                .clip_height = clip_height,
+                                .reach = subpass_reach},
           },
   });
   next_replay_index_ = 0;
@@ -80,19 +90,17 @@ EntityPassClipStack::ClipStateResult EntityPassClipStack::RecordRestore(
   subpass_state.clip_coverage.resize(restoration_index + 1);
   result.clip_did_change = true;
 
-  if (subpass_state.clip_coverage.back().coverage.has_value()) {
-    FML_DCHECK(next_replay_index_ <=
-               subpass_state.rendered_clip_entities.size());
-    // https://github.com/flutter/flutter/issues/162172
-    // This code is slightly wrong and should be popping more than one clip
-    // entry.
-    if (!subpass_state.rendered_clip_entities.empty()) {
-      subpass_state.rendered_clip_entities.pop_back();
-
-      if (next_replay_index_ > subpass_state.rendered_clip_entities.size()) {
-        next_replay_index_ = subpass_state.rendered_clip_entities.size();
-      }
-    }
+  // Drop exactly the replays of the restored clips. Popping one per restore
+  // dropped an outer clip's replay when the restored clip recorded none, so
+  // a later backdrop split replayed the clips without it.
+  // https://github.com/flutter/flutter/issues/162172
+  const size_t replay_count = subpass_state.clip_coverage.back().replay_count;
+  auto& replays = subpass_state.rendered_clip_entities;
+  if (replays.size() > replay_count) {
+    replays.erase(replays.begin() + replay_count, replays.end());
+  }
+  if (next_replay_index_ > subpass_state.rendered_clip_entities.size()) {
+    next_replay_index_ = subpass_state.rendered_clip_entities.size();
   }
   return result;
 }
@@ -103,7 +111,8 @@ EntityPassClipStack::ClipStateResult EntityPassClipStack::RecordClip(
     Point global_pass_position,
     uint32_t clip_depth,
     size_t clip_height_floor,
-    bool is_aa) {
+    bool is_aa,
+    bool limits_reach) {
   ClipStateResult result = {.should_render = false, .clip_did_change = false};
 
   std::optional<Rect> maybe_clip_coverage = CurrentClipCoverage();
@@ -126,6 +135,19 @@ EntityPassClipStack::ClipStateResult EntityPassClipStack::RecordClip(
 
   SubpassState& subpass_state = GetCurrentSubpassState();
 
+  // An intersect clip limits the reach by the size of its whole extent,
+  // wherever it is, so the reach stays the same while it moves.
+  Size reach = CurrentClipReach();
+  const ClipCoverage extent =
+      clip_contents.GetClipCoverage(Rect::MakeMaximum());
+  if (!limits_reach) {
+    // The clip limits only this frame, like the damage of a partial repaint.
+  } else if (!extent.coverage.has_value()) {
+    reach = Size();
+  } else if (!extent.coverage->IsMaximum()) {
+    reach = reach.Min(extent.coverage->GetSize());
+  }
+
   // Compute the previous clip height.
   size_t previous_clip_height = 0;
   if (!subpass_state.clip_coverage.empty()) {
@@ -142,8 +164,10 @@ EntityPassClipStack::ClipStateResult EntityPassClipStack::RecordClip(
       clip_coverage.coverage.has_value() &&
       clip_coverage.coverage.value().Contains(current_clip_coverage)) {
     subpass_state.clip_coverage.push_back(ClipCoverageLayer{
-        .coverage = current_clip_coverage,       //
-        .clip_height = previous_clip_height + 1  //
+        .coverage = current_clip_coverage,        //
+        .clip_height = previous_clip_height + 1,  //
+        .reach = reach,                           //
+        .replay_count = subpass_state.rendered_clip_entities.size(),
     });
 
     return result;
@@ -175,9 +199,10 @@ EntityPassClipStack::ClipStateResult EntityPassClipStack::RecordClip(
   }
 
   subpass_state.clip_coverage.push_back(ClipCoverageLayer{
-      .coverage = coverage_value,              //
-      .clip_height = previous_clip_height + 1  //
-
+      .coverage = coverage_value,               //
+      .clip_height = previous_clip_height + 1,  //
+      .reach = reach,                           //
+      .replay_count = subpass_state.rendered_clip_entities.size() + 1,
   });
   result.clip_did_change = true;
   result.should_render = should_render;

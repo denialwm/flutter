@@ -68,6 +68,7 @@ bool IsYuvFormat(VkFormat format) {
   }
 }
 
+#if !SLIMPELLER
 SkColorType ToSkColorType(VkFormat format) {
   switch (format) {
     case VK_FORMAT_R8G8B8A8_UNORM:
@@ -88,6 +89,7 @@ SkColorType ToSkColorType(VkFormat format) {
       return kUnknown_SkColorType;
   }
 }
+#endif  // !SLIMPELLER
 
 #if IMPELLER_SUPPORTS_RENDERING
 impeller::PixelFormat ToPixelFormat(uint32_t vk_format) {
@@ -340,12 +342,15 @@ sk_sp<DlImage> EmbedderExternalTextureVulkan::ResolveTexture(
     return ResolveTextureImpeller(texture_id, aiks_context, size);
   }
 #endif  // IMPELLER_SUPPORTS_RENDERING
+#if !SLIMPELLER
   if (!!context) {
     return ResolveTextureSkia(texture_id, context, size);
   }
+#endif  // !SLIMPELLER
   return nullptr;
 }
 
+#if !SLIMPELLER
 sk_sp<DlImage> EmbedderExternalTextureVulkan::ResolveTextureSkia(
     int64_t texture_id,
     GrDirectContext* context,
@@ -435,6 +440,7 @@ sk_sp<DlImage> EmbedderExternalTextureVulkan::ResolveTextureSkia(
 
   return DlImageSkia::Make(std::move(image));
 }
+#endif  // !SLIMPELLER
 
 #if IMPELLER_SUPPORTS_RENDERING
 sk_sp<DlImage> EmbedderExternalTextureVulkan::ResolveTextureImpeller(

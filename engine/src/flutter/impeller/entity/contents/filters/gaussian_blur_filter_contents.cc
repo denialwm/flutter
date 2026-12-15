@@ -9,11 +9,13 @@
 #include "flutter/fml/make_copyable.h"
 #include "impeller/entity/contents/clip_contents.h"
 #include "impeller/entity/contents/content_context.h"
+#include "impeller/entity/contents/filters/blur_workspace.h"
 #include "impeller/entity/entity.h"
 #include "impeller/entity/texture_downsample.frag.h"
 #include "impeller/entity/texture_downsample_bounded.frag.h"
 #include "impeller/entity/texture_fill.frag.h"
 #include "impeller/entity/texture_fill.vert.h"
+#include "impeller/entity/texture_fill_strict_src.frag.h"
 #include "impeller/geometry/color.h"
 #include "impeller/renderer/render_pass.h"
 #include "impeller/renderer/vertex_buffer_builder.h"
@@ -165,18 +167,12 @@ Quad CalculateSnapshotUVs(
   FML_DCHECK(input_snapshot.transform.IsTranslationScaleOnly());
   if (source_expanded_coverage_hint.has_value() &&
       input_snapshot_coverage.has_value()) {
-    // Only process the uvs where the blur is happening, not the whole texture.
-    std::optional<Rect> uvs =
-        MakeReferenceUVs(input_snapshot_coverage.value(),
-                         source_expanded_coverage_hint.value())
-            .Intersection(Rect::MakeSize(Size(1, 1)));
-    FML_DCHECK(uvs.has_value());
-    if (uvs.has_value()) {
-      blur_uvs[0] = uvs->GetLeftTop();
-      blur_uvs[1] = uvs->GetRightTop();
-      blur_uvs[2] = uvs->GetLeftBottom();
-      blur_uvs[3] = uvs->GetRightBottom();
-    }
+    // Only process the UVs where the blur is happening, not the whole texture.
+    // Keep coordinates outside [0, 1] so a clamp sampler can provide the blur
+    // halo when the requested coverage crosses a texture edge.
+    Rect uvs = MakeReferenceUVs(input_snapshot_coverage.value(),
+                                source_expanded_coverage_hint.value());
+    blur_uvs = uvs.GetPoints();
   }
   return blur_uvs;
 }
@@ -198,13 +194,22 @@ Scalar FloorToDivisible(Scalar val, Scalar divisor) {
   if (divisor == 0.0f) {
     return val;
   }
+  return std::floor(val / divisor) * divisor;
+}
 
-  Scalar remainder = fmod(val, divisor);
-  if (remainder != 0.0f) {
-    return val - remainder;
-  } else {
-    return val;
+Point RemapTextureCoordinate(Point coordinate, Scalar y_coord_scale) {
+  if (y_coord_scale < 0.0f) {
+    coordinate.y = 1.0f - coordinate.y;
   }
+  return coordinate;
+}
+
+Quad RemapTextureCoordinates(const Quad& coordinates, Scalar y_coord_scale) {
+  Quad result = coordinates;
+  for (Point& coordinate : result) {
+    coordinate = RemapTextureCoordinate(coordinate, y_coord_scale);
+  }
+  return result;
 }
 
 // Precomputes the line equation parameters for a quadrilateral's bounds.
@@ -227,7 +232,11 @@ Scalar FloorToDivisible(Scalar val, Scalar divisor) {
 // [Top-Left, Top-Right, Bottom-Left, Bottom-Right] (a "Z-order" layout,
 // conforming to the return format of Rect::GetPoints()).
 Matrix PrecomputeQuadLineParameters(const Quad& bounds) {
-  auto computeLine = [](const Point& p0, const Point& p1) -> Vector4 {
+  // Reflections reverse the quad's winding. Keep the signed distances positive
+  // on the inside regardless of the transform that produced the bounds.
+  const Scalar winding =
+      Point::Cross(bounds[0], bounds[1], bounds[2]) < 0.0f ? -1.0f : 1.0f;
+  auto computeLine = [winding](const Point& p0, const Point& p1) -> Vector4 {
     // We are deriving the 2D line equation Ax + By + C = 0.
 
     // The normal vector N = (A, B) is perpendicular to the line's
@@ -242,7 +251,7 @@ Matrix PrecomputeQuadLineParameters(const Quad& bounds) {
     // The constant C is solved by ensuring the line passes through p0:
     // A*p0.x + B*p0.y + C = 0
     Scalar C = -(A * p0.x + B * p0.y);
-    return Vector4(A, B, C, 0.0);
+    return Vector4(A * winding, B * winding, C * winding, 0.0);
   };
 
   const Point& topLeft = bounds[0];
@@ -256,6 +265,27 @@ Matrix PrecomputeQuadLineParameters(const Quad& bounds) {
   result.vec[2] = computeLine(botRight, botLeft);   // Bottom
   result.vec[3] = computeLine(botLeft, topLeft);    // Left
   return result;
+}
+
+/// The top-left `size` texels of a persistent BlurWorkspace target.
+struct WorkspaceRegion {
+  RenderTarget target;
+  ISize size;
+};
+
+/// The corners of `region` in its target, normalized to the target's size.
+/// These serve as both unit-projection positions and texture coordinates.
+Quad MakeRegionQuad(const WorkspaceRegion& region) {
+  return Rect::MakeSize(Size(region.size) /
+                        Size(region.target.GetRenderTargetSize()))
+      .GetPoints();
+}
+
+/// Clamps reads of `region` to its edge texel centers.
+Vector4 MakeRegionSampleBounds(const WorkspaceRegion& region) {
+  return Snapshot{.texture = region.target.GetRenderTargetTexture(),
+                  .sample_bounds = Rect::MakeSize(region.size)}
+      .GetSampleBoundsUVs();
 }
 
 struct DownsamplePassArgs {
@@ -287,11 +317,13 @@ DownsamplePassArgs CalculateDownsamplePassArgs(
     const Snapshot& input_snapshot,
     const std::optional<Rect>& source_expanded_coverage_hint,
     const std::optional<Quad>& source_bounds,
-    const std::shared_ptr<FilterInput>& input,
-    const Entity& snapshot_entity) {
-  Scalar desired_scalar =
-      std::min(GaussianBlurFilterContents::CalculateScale(scaled_sigma.x),
-               GaussianBlurFilterContents::CalculateScale(scaled_sigma.y));
+    const Entity& snapshot_entity,
+    Entity::TileMode tile_mode,
+    Scalar downsample_scale) {
+  Scalar desired_scalar = std::min(GaussianBlurFilterContents::CalculateScale(
+                                       scaled_sigma.x, downsample_scale),
+                                   GaussianBlurFilterContents::CalculateScale(
+                                       scaled_sigma.y, downsample_scale));
 
   // TODO(jonahwilliams): If desired_scalar is 1.0 and we fully acquired the
   // gutter from the expanded_coverage_hint, we can skip the downsample pass.
@@ -306,16 +338,28 @@ DownsamplePassArgs CalculateDownsamplePassArgs(
   //   !input_snapshot->GetCoverage()->Expand(-local_padding)
   //     .Contains(coverage_hint.value()))
 
-  std::optional<Rect> snapshot_coverage = input_snapshot.GetCoverage();
-  if (input_snapshot.transform.Equals(snapshot_entity.GetTransform()) &&
+  // A sample-bounded snapshot behaves exactly like a texture cropped to its
+  // sample bounds. Plan the passes for that crop; only the texture coordinates
+  // address the larger texture.
+  const ISize input_snapshot_size = input_snapshot.texture->GetSize();
+  const Rect sample_rect = input_snapshot.sample_bounds.value_or(
+      Rect::MakeSize(input_snapshot_size));
+  const Matrix sample_transform =
+      input_snapshot.transform *
+      Matrix::MakeTranslation(sample_rect.GetOrigin());
+  const std::optional<Rect> snapshot_coverage =
+      sample_rect.TransformBounds(input_snapshot.transform);
+  const bool can_sample_outside_snapshot =
+      tile_mode == Entity::TileMode::kClamp && !source_bounds.has_value();
+  if (sample_transform.Equals(snapshot_entity.GetTransform()) &&
       source_expanded_coverage_hint.has_value() &&
       snapshot_coverage.has_value() &&
-      snapshot_coverage->Contains(source_expanded_coverage_hint.value())) {
-    // If the snapshot's transform is the identity transform and we have
-    // coverage hint that fits inside of the snapshots coverage that means the
-    // coverage hint was ignored so we will trim out the area we are interested
-    // in the down-sample pass. This usually means we have a backdrop image
-    // filter.
+      (snapshot_coverage->Contains(source_expanded_coverage_hint.value()) ||
+       can_sample_outside_snapshot)) {
+    // If the snapshot's transform matches the requested transform and its
+    // coverage hint was ignored, trim the downsample pass to the area we need.
+    // Clamp mode can also trim when the blur halo crosses a snapshot edge
+    // because the sampler supplies the missing edge pixels.
     //
     // The region we cut out will be aligned with the down-sample divisor to
     // avoid pixel alignment problems that create shimmering.
@@ -355,8 +399,7 @@ DownsamplePassArgs CalculateDownsamplePassArgs(
             {aligned_coverage_hint.GetX(), aligned_coverage_hint.GetY(), 0})};
   } else {
     //////////////////////////////////////////////////////////////////////////////
-    auto input_snapshot_size = input_snapshot.texture->GetSize();
-    Rect source_rect = Rect::MakeSize(input_snapshot_size);
+    const Rect source_rect = sample_rect;
     Rect source_rect_padded = source_rect.Expand(padding);
     Vector2 downsampled_size = source_rect_padded.GetSize() * downsample_scalar;
     ISize subpass_size =
@@ -380,12 +423,12 @@ DownsamplePassArgs CalculateDownsamplePassArgs(
 
     Vector2 effective_scalar =
         Vector2(subpass_size) / source_rect_padded.GetSize();
-    Quad uvs = GaussianBlurFilterContents::CalculateUVs(
-        input, snapshot_entity, source_rect_padded, input_snapshot_size);
+    Quad uvs = GaussianBlurFilterContents::CalculateUVs(source_rect_padded,
+                                                        input_snapshot_size);
     std::optional<Quad> uv_bounds;
     if (source_bounds.has_value()) {
       uv_bounds = MakeReferenceUVs(
-          source_rect,
+          Rect::MakeSize(input_snapshot_size),
           input_snapshot.transform.Invert().Transform(source_bounds.value()));
     }
 
@@ -395,7 +438,8 @@ DownsamplePassArgs CalculateDownsamplePassArgs(
         .uv_bounds = uv_bounds,
         .effective_scalar = effective_scalar,
         .transform = input_snapshot.transform *
-                     Matrix::MakeTranslation(-divisible_padding),
+                     Matrix::MakeTranslation(source_rect.GetOrigin() -
+                                             divisible_padding),
     };
   }
 }
@@ -408,8 +452,35 @@ fml::StatusOr<RenderTarget> MakeDownsampleSubpass(
     const std::shared_ptr<Texture>& input_texture,
     const SamplerDescriptor& sampler_descriptor,
     const DownsamplePassArgs& pass_args,
-    Entity::TileMode tile_mode) {
+    Entity::TileMode tile_mode,
+    const std::optional<Vector4>& sample_bounds,
+    const std::optional<WorkspaceRegion>& destination,
+    std::string_view pass_label) {
   using VS = TextureFillVertexShader;
+  const Quad positions =
+      destination.has_value()
+          ? MakeRegionQuad(destination.value())
+          : Quad{Point(0, 0), Point(1, 0), Point(0, 1), Point(1, 1)};
+  // A workspace region keeps stale texels from earlier blurs; replace them.
+  const auto make_pipeline_options = [&](RenderPass& pass) {
+    auto pipeline_options = OptionsFromPass(pass);
+    pipeline_options.primitive_type = PrimitiveType::kTriangleStrip;
+    if (destination.has_value()) {
+      pipeline_options.blend_mode = BlendMode::kSrc;
+    }
+    return pipeline_options;
+  };
+  const auto make_subpass =
+      [&](const ContentContext::SubpassCallback& subpass_callback) {
+        if (destination.has_value()) {
+          return renderer.MakeSubpass(pass_label, destination->target,
+                                      command_buffer, subpass_callback);
+        }
+        return renderer.MakeSubpass(pass_label, pass_args.subpass_size,
+                                    command_buffer, subpass_callback,
+                                    /*msaa_enabled=*/false,
+                                    /*depth_stencil_enabled=*/false);
+      };
 
   // If the texture already had mip levels generated, then we can use the
   // original downsample shader.
@@ -427,22 +498,22 @@ fml::StatusOr<RenderTarget> MakeDownsampleSubpass(
           HostBuffer& data_host_buffer = renderer.GetTransientsDataBuffer();
 
           pass.SetCommandLabel("Gaussian blur downsample");
-          auto pipeline_options = OptionsFromPass(pass);
-          pipeline_options.primitive_type = PrimitiveType::kTriangleStrip;
-          pass.SetPipeline(renderer.GetTexturePipeline(pipeline_options));
+          auto pipeline_options = make_pipeline_options(pass);
+          pass.SetPipeline(
+              sample_bounds.has_value()
+                  ? renderer.GetTextureStrictSrcPipeline(pipeline_options)
+                  : renderer.GetTexturePipeline(pipeline_options));
 
           TextureFillVertexShader::FrameInfo frame_info;
           frame_info.mvp = Matrix::MakeOrthographic(ISize(1, 1));
 
-          TextureFillFragmentShader::FragInfo frag_info;
-          frag_info.alpha = 1.0;
-
-          const Quad& uvs = pass_args.uvs;
+          const Quad uvs = RemapTextureCoordinates(
+              pass_args.uvs, input_texture->GetYCoordScale());
           std::array<VS::PerVertexData, 4> vertices = {
-              VS::PerVertexData{Point(0, 0), uvs[0]},
-              VS::PerVertexData{Point(1, 0), uvs[1]},
-              VS::PerVertexData{Point(0, 1), uvs[2]},
-              VS::PerVertexData{Point(1, 1), uvs[3]},
+              VS::PerVertexData{positions[0], uvs[0]},
+              VS::PerVertexData{positions[1], uvs[1]},
+              VS::PerVertexData{positions[2], uvs[2]},
+              VS::PerVertexData{positions[3], uvs[3]},
           };
           pass.SetVertexBuffer(CreateVertexBuffer(vertices, data_host_buffer));
 
@@ -452,19 +523,29 @@ fml::StatusOr<RenderTarget> MakeDownsampleSubpass(
           linear_sampler_descriptor.min_filter = MinMagFilter::kLinear;
           TextureFillVertexShader::BindFrameInfo(
               pass, data_host_buffer.EmplaceUniform(frame_info));
-          TextureFillFragmentShader::BindFragInfo(
-              pass, data_host_buffer.EmplaceUniform(frag_info));
-          TextureFillFragmentShader::BindTextureSampler(
-              pass, input_texture,
+          const raw_ptr<const Sampler> sampler =
               renderer.GetContext()->GetSamplerLibrary()->GetSampler(
-                  linear_sampler_descriptor));
+                  linear_sampler_descriptor);
+          if (sample_bounds.has_value()) {
+            TextureFillStrictSrcFragmentShader::FragInfo frag_info;
+            frag_info.source_rect = sample_bounds.value();
+            frag_info.alpha = 1.0;
+            TextureFillStrictSrcFragmentShader::BindFragInfo(
+                pass, data_host_buffer.EmplaceUniform(frag_info));
+            TextureFillStrictSrcFragmentShader::BindTextureSampler(
+                pass, input_texture, sampler);
+          } else {
+            TextureFillFragmentShader::FragInfo frag_info;
+            frag_info.alpha = 1.0;
+            TextureFillFragmentShader::BindFragInfo(
+                pass, data_host_buffer.EmplaceUniform(frag_info));
+            TextureFillFragmentShader::BindTextureSampler(pass, input_texture,
+                                                          sampler);
+          }
 
           return pass.Draw().ok();
         };
-    return renderer.MakeSubpass("Gaussian Blur Filter", pass_args.subpass_size,
-                                command_buffer, subpass_callback,
-                                /*msaa_enabled=*/false,
-                                /*depth_stencil_enabled=*/false);
+    return make_subpass(subpass_callback);
   } else {
     // This assumes we don't scale below 1/16.
     Scalar edge = 1.0;
@@ -481,15 +562,15 @@ fml::StatusOr<RenderTarget> MakeDownsampleSubpass(
           HostBuffer& data_host_buffer = renderer.GetTransientsDataBuffer();
 
           pass.SetCommandLabel("Gaussian blur downsample");
-          auto pipeline_options = OptionsFromPass(pass);
-          pipeline_options.primitive_type = PrimitiveType::kTriangleStrip;
+          auto pipeline_options = make_pipeline_options(pass);
           if (pass_args.uv_bounds.has_value()) {
             pass.SetPipeline(
                 renderer.GetDownsampleBoundedPipeline(pipeline_options));
 
             TextureDownsampleBoundedFragmentShader::BoundInfo bound_info;
-            bound_info.quad_line_params =
-                PrecomputeQuadLineParameters(pass_args.uv_bounds.value());
+            bound_info.quad_line_params = PrecomputeQuadLineParameters(
+                RemapTextureCoordinates(pass_args.uv_bounds.value(),
+                                        input_texture->GetYCoordScale()));
             TextureDownsampleBoundedFragmentShader::BindBoundInfo(
                 pass, data_host_buffer.EmplaceUniform(bound_info));
           } else {
@@ -517,13 +598,16 @@ fml::StatusOr<RenderTarget> MakeDownsampleSubpass(
           frag_info.edge = edge;
           frag_info.ratio = ratio;
           frag_info.pixel_size = Vector2(1.0f / Size(input_texture->GetSize()));
+          frag_info.sample_bounds =
+              sample_bounds.value_or(Snapshot::GetUnboundedSampleUVs());
 
-          const Quad& uvs = pass_args.uvs;
+          const Quad uvs = RemapTextureCoordinates(
+              pass_args.uvs, input_texture->GetYCoordScale());
           std::array<VS::PerVertexData, 4> vertices = {
-              VS::PerVertexData{Point(0, 0), uvs[0]},
-              VS::PerVertexData{Point(1, 0), uvs[1]},
-              VS::PerVertexData{Point(0, 1), uvs[2]},
-              VS::PerVertexData{Point(1, 1), uvs[3]},
+              VS::PerVertexData{positions[0], uvs[0]},
+              VS::PerVertexData{positions[1], uvs[1]},
+              VS::PerVertexData{positions[2], uvs[2]},
+              VS::PerVertexData{positions[3], uvs[3]},
           };
           pass.SetVertexBuffer(CreateVertexBuffer(vertices, data_host_buffer));
 
@@ -542,33 +626,24 @@ fml::StatusOr<RenderTarget> MakeDownsampleSubpass(
 
           return pass.Draw().ok();
         };
-    return renderer.MakeSubpass("Gaussian Blur Filter", pass_args.subpass_size,
-                                command_buffer, subpass_callback,
-                                /*msaa_enabled=*/false,
-                                /*depth_stencil_enabled=*/false);
+    return make_subpass(subpass_callback);
   }
 }
 
-fml::StatusOr<RenderTarget> MakeBlurSubpass(
+fml::StatusOr<RenderTarget> MakeGaussianBlurSubpass(
     const ContentContext& renderer,
     const std::shared_ptr<CommandBuffer>& command_buffer,
-    const RenderTarget& input_pass,
+    const std::shared_ptr<Texture>& input_texture,
     const SamplerDescriptor& sampler_descriptor,
     const BlurParameters& blur_info,
     std::optional<RenderTarget> destination_target,
-    const Quad& blur_uvs) {
+    const ISize& subpass_size,
+    const Quad& positions,
+    const Quad& texture_uvs,
+    const Vector4& sample_bounds,
+    std::string_view pass_label,
+    bool replace_destination = false) {
   using VS = GaussianBlurVertexShader;
-
-  if (blur_info.blur_sigma < kEhCloseEnough) {
-    return input_pass;
-  }
-
-  const std::shared_ptr<Texture>& input_texture =
-      input_pass.GetRenderTargetTexture();
-
-  // TODO(gaaclarke): This blurs the whole image, but because we know the clip
-  //                  region we could focus on just blurring that.
-  ISize subpass_size = input_texture->GetSize();
   ContentContext::SubpassCallback subpass_callback =
       [&](const ContentContext& renderer, RenderPass& pass) {
         GaussianBlurVertexShader::FrameInfo frame_info;
@@ -578,6 +653,9 @@ fml::StatusOr<RenderTarget> MakeBlurSubpass(
 
         ContentContextOptions options = OptionsFromPass(pass);
         options.primitive_type = PrimitiveType::kTriangleStrip;
+        if (replace_destination) {
+          options.blend_mode = BlendMode::kSrc;
+        }
         pass.SetPipeline(renderer.GetGaussianBlurPipeline(options));
 
         KernelSamples kernel_info = GenerateBlurInfo(blur_info);
@@ -586,14 +664,17 @@ fml::StatusOr<RenderTarget> MakeBlurSubpass(
         GaussianBlurFragmentShader::FragInfo frag_info;
         frag_info.unpremultiply = blur_info.apply_unpremultiply;
         frag_info.sample_count = lerped_kernel.sample_count;
+        frag_info.sample_bounds = sample_bounds;
         GaussianBlurFragmentShader::BindFragInfo(
             pass, data_host_buffer.EmplaceUniform(frag_info));
 
+        const Quad remapped_texture_uvs = RemapTextureCoordinates(
+            texture_uvs, input_texture->GetYCoordScale());
         std::array<VS::PerVertexData, 4> vertices = {
-            VS::PerVertexData{blur_uvs[0], blur_uvs[0]},
-            VS::PerVertexData{blur_uvs[1], blur_uvs[1]},
-            VS::PerVertexData{blur_uvs[2], blur_uvs[2]},
-            VS::PerVertexData{blur_uvs[3], blur_uvs[3]},
+            VS::PerVertexData{positions[0], remapped_texture_uvs[0]},
+            VS::PerVertexData{positions[1], remapped_texture_uvs[1]},
+            VS::PerVertexData{positions[2], remapped_texture_uvs[2]},
+            VS::PerVertexData{positions[3], remapped_texture_uvs[3]},
         };
         pass.SetVertexBuffer(CreateVertexBuffer(vertices, data_host_buffer));
 
@@ -612,14 +693,37 @@ fml::StatusOr<RenderTarget> MakeBlurSubpass(
         return pass.Draw().ok();
       };
   if (destination_target.has_value()) {
-    return renderer.MakeSubpass("Gaussian Blur Filter",
-                                destination_target.value(), command_buffer,
-                                subpass_callback);
+    return renderer.MakeSubpass(pass_label, destination_target.value(),
+                                command_buffer, subpass_callback);
   } else {
     return renderer.MakeSubpass(
-        "Gaussian Blur Filter", subpass_size, command_buffer, subpass_callback,
+        pass_label, subpass_size, command_buffer, subpass_callback,
         /*msaa_enabled=*/false, /*depth_stencil_enabled=*/false);
   }
+}
+
+fml::StatusOr<RenderTarget> MakeBlurSubpass(
+    const ContentContext& renderer,
+    const std::shared_ptr<CommandBuffer>& command_buffer,
+    const RenderTarget& input_pass,
+    const SamplerDescriptor& sampler_descriptor,
+    const BlurParameters& blur_info,
+    std::optional<RenderTarget> destination_target,
+    const Quad& blur_uvs,
+    std::string_view pass_label) {
+  if (blur_info.blur_sigma < kEhCloseEnough) {
+    return input_pass;
+  }
+
+  const std::shared_ptr<Texture>& input_texture =
+      input_pass.GetRenderTargetTexture();
+
+  // TODO(gaaclarke): This blurs the whole image, but because we know the clip
+  //                  region we could focus on just blurring that.
+  return MakeGaussianBlurSubpass(
+      renderer, command_buffer, input_texture, sampler_descriptor, blur_info,
+      destination_target, input_texture->GetSize(), blur_uvs, blur_uvs,
+      Snapshot::GetUnboundedSampleUVs(), pass_label);
 }
 
 int ScaleBlurRadius(Scalar radius, Scalar scalar) {
@@ -735,12 +839,14 @@ GaussianBlurFilterContents::GaussianBlurFilterContents(
     Entity::TileMode tile_mode,
     std::optional<Rect> bounds,
     BlurStyle mask_blur_style,
-    const Geometry* mask_geometry)
+    const Geometry* mask_geometry,
+    Scalar downsample_scale)
     : sigma_(sigma_x, sigma_y),
       tile_mode_(tile_mode),
       bounds_(bounds),
       mask_blur_style_(mask_blur_style),
-      mask_geometry_(mask_geometry) {
+      mask_geometry_(mask_geometry),
+      downsample_scale_(std::clamp(downsample_scale, 0.0625f, 1.0f)) {
   // This is supposed to be enforced at a higher level.
   FML_DCHECK(mask_blur_style == BlurStyle::kNormal ||
              mask_blur_style == BlurStyle::kSolid ||
@@ -751,17 +857,23 @@ GaussianBlurFilterContents::GaussianBlurFilterContents(
 // This value was extracted from Skia, see:
 //  * https://github.com/google/skia/blob/d29cc3fe182f6e8a8539004a6a4ee8251677a6fd/src/gpu/ganesh/GrBlurUtils.cpp#L2561-L2576
 //  * https://github.com/google/skia/blob/d29cc3fe182f6e8a8539004a6a4ee8251677a6fd/src/gpu/BlurUtils.h#L57
-Scalar GaussianBlurFilterContents::CalculateScale(Scalar sigma) {
+Scalar GaussianBlurFilterContents::CalculateScale(Scalar sigma,
+                                                  Scalar downsample_scale) {
+  Scalar result = 1.0f;
   if (sigma <= 4) {
-    return 1.0;
+    return std::max(0.0625f, result * downsample_scale);
   }
-  Scalar raw_result = 4.0 / sigma;
+  // Keep the convolution kernel small and let the downsample filter reject
+  // frequencies that the blur would remove anyway. An effective sigma near 2
+  // retains the useful signal while reducing both the number of filtered
+  // pixels and the number of samples per pixel.
+  Scalar raw_result = 2.0 / sigma;
   // Round to the nearest 1/(2^n) to get the best quality down scaling.
   Scalar exponent = round(log2f(raw_result));
   // Don't scale down below 1/16th to preserve signal.
   exponent = std::max(-4.0f, exponent);
   Scalar rounded = powf(2.0f, exponent);
-  Scalar result = rounded;
+  result = rounded;
   // Extend the range of the 1/8th downsample based on the effective kernel size
   // for the blur.
   if (rounded < 0.125f) {
@@ -775,7 +887,7 @@ Scalar GaussianBlurFilterContents::CalculateScale(Scalar sigma) {
     result = kernel_size_plus <= kEighthDownsampleKernalWidthMax ? rounded_plus
                                                                  : rounded;
   }
-  return result;
+  return std::max(0.0625f, result * downsample_scale);
 };
 
 std::optional<Rect> GaussianBlurFilterContents::GetFilterSourceCoverage(
@@ -865,76 +977,262 @@ std::optional<Entity> GaussianBlurFilterContents::RenderFilter(
     return result;
   }
 
-  // Note: The code below uses three different command buffers when it would be
-  // possible to combine the operations into a single buffer. From testing and
-  // user bug reports (see https://github.com/flutter/flutter/issues/154046 ),
-  // this sometimes causes deviceLost errors on older Adreno devices. Breaking
-  // the work up into three different command buffers seems to prevent this
-  // crash.
-  std::shared_ptr<CommandBuffer> command_buffer_1 =
-      renderer.GetContext()->CreateCommandBuffer();
-  if (!command_buffer_1) {
-    return std::nullopt;
-  }
-
   DownsamplePassArgs downsample_pass_args = CalculateDownsamplePassArgs(
       blur_info.scaled_sigma, blur_info.padding, input_snapshot.value(),
-      source_expanded_coverage_hint, source_bounds, inputs[0], snapshot_entity);
+      source_expanded_coverage_hint, source_bounds, snapshot_entity, tile_mode_,
+      downsample_scale_);
 
-  fml::StatusOr<RenderTarget> pass1_out = MakeDownsampleSubpass(
-      renderer, command_buffer_1, input_snapshot->texture,
-      input_snapshot->sampler_descriptor, downsample_pass_args, tile_mode_);
-
-  if (!pass1_out.ok()) {
-    return std::nullopt;
-  }
-
-  Vector2 pass1_pixel_size =
-      1.0 / Vector2(pass1_out.value().GetRenderTargetTexture()->GetSize());
-
+  Vector2 downsampled_pixel_size =
+      1.0 / Vector2(downsample_pass_args.subpass_size);
   Quad blur_uvs = {Point(0, 0), Point(1, 0), Point(0, 1), Point(1, 1)};
+  BlurParameters vertical_blur = {
+      .blur_uv_offset = Point(0.0, downsampled_pixel_size.y),
+      .blur_sigma =
+          blur_info.scaled_sigma.y * downsample_pass_args.effective_scalar.y,
+      .blur_radius = ScaleBlurRadius(blur_info.blur_radius.y,
+                                     downsample_pass_args.effective_scalar.y),
+      .step_size = 1,
+      .apply_unpremultiply = false,
+  };
 
-  std::shared_ptr<CommandBuffer> command_buffer_2 =
-      renderer.GetContext()->CreateCommandBuffer();
-  if (!command_buffer_2) {
-    return std::nullopt;
+  // On GLES, moderate unbounded blurs can convolve the source vertically while
+  // writing directly at the downsampled size. This removes one full render
+  // pass and its intermediate texture without changing the final horizontal
+  // pass. Smaller scales retain the dedicated downsample shader, which takes
+  // additional samples to preserve the signal. Bounded blurs retain their
+  // explicit transparent-edge sampling.
+  const bool fuse_downsample_and_vertical_blur =
+      renderer.GetContext()->GetBackendType() ==
+          Context::BackendType::kOpenGLES &&
+      !downsample_pass_args.uv_bounds.has_value() &&
+      downsample_pass_args.effective_scalar.x >= 0.5f &&
+      downsample_pass_args.effective_scalar.y >= 0.5f &&
+      vertical_blur.blur_sigma >= kEhCloseEnough;
+
+  const std::string_view downsample_pass_label =
+      IsBackdropFilter() ? "Denial Backdrop Blur Downsample"
+                         : "Gaussian Blur Filter";
+  const std::string_view vertical_pass_label =
+      IsBackdropFilter() ? "Denial Backdrop Blur Vertical"
+                         : "Gaussian Blur Filter";
+  const std::string_view horizontal_pass_label =
+      IsBackdropFilter() ? "Denial Backdrop Blur Horizontal"
+                         : "Gaussian Blur Filter";
+
+  // The output transform maps result texels into the entity's space.
+  const Matrix blur_output_transform =
+      entity.GetTransform() *                                   //
+      Matrix::MakeScale(1.f / blur_info.source_space_scalar) *  //
+      Matrix::MakeTranslation(-1 * blur_info.source_space_offset) *
+      downsample_pass_args.transform *  //
+      Matrix::MakeScale(1 / downsample_pass_args.effective_scalar);
+  const SamplerDescriptor output_sampler = MakeSamplerDescriptor(
+      MinMagFilter::kLinear, SamplerAddressMode::kClampToEdge);
+
+  // A result its caller consumes before any other blur renders needs no
+  // targets of its own. Each pass renders into the top-left region of one
+  // persistent workspace target and reads the previous pass from the other,
+  // clamped to its region exactly as clamp-to-edge reads an exact target.
+  std::optional<std::array<RenderTarget, 2>> workspace;
+  if (result_is_transient_ && mask_blur_style_ == BlurStyle::kNormal &&
+      renderer.GetContext()->GetBackendType() ==
+          Context::BackendType::kOpenGLES) {
+    workspace = renderer.GetBlurWorkspace().Get(
+        *renderer.GetContext(), downsample_pass_args.subpass_size);
+    if (workspace.has_value() &&
+        (input_snapshot->texture == (*workspace)[0].GetRenderTargetTexture() ||
+         input_snapshot->texture == (*workspace)[1].GetRenderTargetTexture())) {
+      workspace.reset();
+    }
   }
+  if (workspace.has_value()) {
+    const ISize region_size = downsample_pass_args.subpass_size;
+    const WorkspaceRegion regions[2] = {{(*workspace)[0], region_size},
+                                        {(*workspace)[1], region_size}};
+    const Quad region_quad = MakeRegionQuad(regions[0]);
+    const Vector2 workspace_texel =
+        1.0f / Vector2((*workspace)[0].GetRenderTargetSize());
+    std::shared_ptr<CommandBuffer> command_buffer =
+        renderer.GetContext()->CreateCommandBuffer();
+    if (!command_buffer) {
+      return std::nullopt;
+    }
 
-  fml::StatusOr<RenderTarget> pass2_out = MakeBlurSubpass(
-      renderer, command_buffer_2, /*input_pass=*/pass1_out.value(),
-      input_snapshot->sampler_descriptor,
-      BlurParameters{
-          .blur_uv_offset = Point(0.0, pass1_pixel_size.y),
-          .blur_sigma = blur_info.scaled_sigma.y *
-                        downsample_pass_args.effective_scalar.y,
-          .blur_radius = ScaleBlurRadius(
-              blur_info.blur_radius.y, downsample_pass_args.effective_scalar.y),
+    // The region holding the latest pass.
+    size_t current = 0;
+    if (fuse_downsample_and_vertical_blur) {
+      SamplerDescriptor source_sampler = input_snapshot->sampler_descriptor;
+      SetTileMode(&source_sampler, renderer, tile_mode_);
+      source_sampler.mip_filter = MipFilter::kBase;
+      const BlurParameters source_vertical_blur = {
+          .blur_uv_offset =
+              Point(0.0, 1.0f / input_snapshot->texture->GetSize().height),
+          .blur_sigma = blur_info.scaled_sigma.y,
+          .blur_radius = ScaleBlurRadius(blur_info.blur_radius.y, 1.0f),
           .step_size = 1,
           .apply_unpremultiply = false,
-      },
-      /*destination_target=*/std::nullopt, blur_uvs);
+      };
+      if (!MakeGaussianBlurSubpass(
+               renderer, command_buffer, input_snapshot->texture,
+               source_sampler, source_vertical_blur, regions[0].target,
+               region_size, region_quad, downsample_pass_args.uvs,
+               input_snapshot->GetSampleBoundsUVs(), vertical_pass_label,
+               /*replace_destination=*/true)
+               .ok()) {
+        return std::nullopt;
+      }
+    } else {
+      if (!MakeDownsampleSubpass(
+               renderer, command_buffer, input_snapshot->texture,
+               input_snapshot->sampler_descriptor, downsample_pass_args,
+               tile_mode_,
+               input_snapshot->sample_bounds.has_value()
+                   ? std::make_optional(input_snapshot->GetSampleBoundsUVs())
+                   : std::nullopt,
+               regions[0], downsample_pass_label)
+               .ok()) {
+        return std::nullopt;
+      }
+      if (vertical_blur.blur_sigma >= kEhCloseEnough) {
+        BlurParameters workspace_vertical_blur = vertical_blur;
+        workspace_vertical_blur.blur_uv_offset = Point(0.0, workspace_texel.y);
+        if (!MakeGaussianBlurSubpass(
+                 renderer, command_buffer,
+                 regions[0].target.GetRenderTargetTexture(),
+                 input_snapshot->sampler_descriptor, workspace_vertical_blur,
+                 regions[1].target, region_size, region_quad, region_quad,
+                 MakeRegionSampleBounds(regions[0]), vertical_pass_label,
+                 /*replace_destination=*/true)
+                 .ok()) {
+          return std::nullopt;
+        }
+        current = 1;
+      }
+    }
 
-  if (!pass2_out.ok()) {
-    return std::nullopt;
+    const BlurParameters workspace_horizontal_blur = {
+        .blur_uv_offset = Point(workspace_texel.x, 0.0),
+        .blur_sigma =
+            blur_info.scaled_sigma.x * downsample_pass_args.effective_scalar.x,
+        .blur_radius = ScaleBlurRadius(blur_info.blur_radius.x,
+                                       downsample_pass_args.effective_scalar.x),
+        .step_size = 1,
+        .apply_unpremultiply = bounds_.has_value(),
+    };
+    if (workspace_horizontal_blur.blur_sigma >= kEhCloseEnough) {
+      if (!MakeGaussianBlurSubpass(
+               renderer, command_buffer,
+               regions[current].target.GetRenderTargetTexture(),
+               input_snapshot->sampler_descriptor, workspace_horizontal_blur,
+               regions[1 - current].target, region_size, region_quad,
+               region_quad, MakeRegionSampleBounds(regions[current]),
+               horizontal_pass_label, /*replace_destination=*/true)
+               .ok()) {
+        return std::nullopt;
+      }
+      current = 1 - current;
+    }
+    if (!renderer.GetContext()->EnqueueCommandBuffer(
+            std::move(command_buffer))) {
+      return std::nullopt;
+    }
+
+    Entity blur_output_entity = Entity::FromSnapshot(
+        Snapshot{
+            .texture = regions[current].target.GetRenderTargetTexture(),
+            .transform = blur_output_transform,
+            .sampler_descriptor = output_sampler,
+            .opacity = input_snapshot->opacity,
+            .needs_rasterization_for_runtime_effects = true,
+            .sample_bounds = Rect::MakeSize(region_size),
+        },
+        entity.GetBlendMode());
+    return ApplyBlurStyle(mask_blur_style_, entity, inputs[0],
+                          input_snapshot.value(), std::move(blur_output_entity),
+                          mask_geometry_, blur_info.source_space_scalar,
+                          blur_info.source_space_offset);
   }
 
-  std::shared_ptr<CommandBuffer> command_buffer_3 =
+  // Non-fused backends intentionally retain separate command buffers. Some
+  // Vulkan Adreno devices report device loss when all three blur passes share
+  // one command buffer (https://github.com/flutter/flutter/issues/154046).
+  std::shared_ptr<CommandBuffer> first_command_buffer =
       renderer.GetContext()->CreateCommandBuffer();
-  if (!command_buffer_3) {
+  if (!first_command_buffer) {
     return std::nullopt;
   }
 
-  // Only ping pong if the first pass actually created a render target.
-  auto pass3_destination = pass2_out.value().GetRenderTargetTexture() !=
-                                   pass1_out.value().GetRenderTargetTexture()
-                               ? std::optional<RenderTarget>(pass1_out.value())
-                               : std::optional<RenderTarget>(std::nullopt);
+  std::shared_ptr<CommandBuffer> vertical_command_buffer;
+  std::optional<RenderTarget> vertical_pass;
+  std::optional<RenderTarget> horizontal_destination;
+  if (fuse_downsample_and_vertical_blur) {
+    SamplerDescriptor source_sampler = input_snapshot->sampler_descriptor;
+    SetTileMode(&source_sampler, renderer, tile_mode_);
+    source_sampler.mip_filter = MipFilter::kBase;
 
-  fml::StatusOr<RenderTarget> pass3_out = MakeBlurSubpass(
-      renderer, command_buffer_3, /*input_pass=*/pass2_out.value(),
-      input_snapshot->sampler_descriptor,
+    BlurParameters source_vertical_blur = {
+        .blur_uv_offset =
+            Point(0.0, 1.0f / input_snapshot->texture->GetSize().height),
+        .blur_sigma = blur_info.scaled_sigma.y,
+        .blur_radius = ScaleBlurRadius(blur_info.blur_radius.y, 1.0f),
+        .step_size = 1,
+        .apply_unpremultiply = false,
+    };
+
+    fml::StatusOr<RenderTarget> fused_pass = MakeGaussianBlurSubpass(
+        renderer, first_command_buffer, input_snapshot->texture, source_sampler,
+        source_vertical_blur, /*destination_target=*/std::nullopt,
+        downsample_pass_args.subpass_size, blur_uvs, downsample_pass_args.uvs,
+        input_snapshot->GetSampleBoundsUVs(), vertical_pass_label);
+    if (!fused_pass.ok()) {
+      return std::nullopt;
+    }
+    vertical_pass = fused_pass.value();
+  } else {
+    fml::StatusOr<RenderTarget> downsample_pass = MakeDownsampleSubpass(
+        renderer, first_command_buffer, input_snapshot->texture,
+        input_snapshot->sampler_descriptor, downsample_pass_args, tile_mode_,
+        input_snapshot->sample_bounds.has_value()
+            ? std::make_optional(input_snapshot->GetSampleBoundsUVs())
+            : std::nullopt,
+        /*destination=*/std::nullopt, downsample_pass_label);
+    if (!downsample_pass.ok()) {
+      return std::nullopt;
+    }
+
+    vertical_command_buffer = renderer.GetContext()->CreateCommandBuffer();
+    if (!vertical_command_buffer) {
+      return std::nullopt;
+    }
+    fml::StatusOr<RenderTarget> blur_pass = MakeBlurSubpass(
+        renderer, vertical_command_buffer,
+        /*input_pass=*/downsample_pass.value(),
+        input_snapshot->sampler_descriptor, vertical_blur,
+        /*destination_target=*/std::nullopt, blur_uvs, vertical_pass_label);
+    if (!blur_pass.ok()) {
+      return std::nullopt;
+    }
+    vertical_pass = blur_pass.value();
+
+    // Reuse the downsample target for the horizontal pass when the vertical
+    // pass allocated a second target.
+    if (blur_pass.value().GetRenderTargetTexture() !=
+        downsample_pass.value().GetRenderTargetTexture()) {
+      horizontal_destination = downsample_pass.value();
+    }
+  }
+
+  std::shared_ptr<CommandBuffer> horizontal_command_buffer =
+      renderer.GetContext()->CreateCommandBuffer();
+  if (!horizontal_command_buffer) {
+    return std::nullopt;
+  }
+
+  fml::StatusOr<RenderTarget> horizontal_pass = MakeBlurSubpass(
+      renderer, horizontal_command_buffer,
+      /*input_pass=*/vertical_pass.value(), input_snapshot->sampler_descriptor,
       BlurParameters{
-          .blur_uv_offset = Point(pass1_pixel_size.x, 0.0),
+          .blur_uv_offset = Point(downsampled_pixel_size.x, 0.0),
           .blur_sigma = blur_info.scaled_sigma.x *
                         downsample_pass_args.effective_scalar.x,
           .blur_radius = ScaleBlurRadius(
@@ -942,40 +1240,32 @@ std::optional<Entity> GaussianBlurFilterContents::RenderFilter(
           .step_size = 1,
           .apply_unpremultiply = bounds_.has_value(),
       },
-      pass3_destination, blur_uvs);
+      horizontal_destination, blur_uvs, horizontal_pass_label);
 
-  if (!pass3_out.ok()) {
+  if (!horizontal_pass.ok()) {
     return std::nullopt;
   }
 
-  if (!(renderer.GetContext()->EnqueueCommandBuffer(
-            std::move(command_buffer_1)) &&
-        renderer.GetContext()->EnqueueCommandBuffer(
-            std::move(command_buffer_2)) &&
-        renderer.GetContext()->EnqueueCommandBuffer(
-            std::move(command_buffer_3)))) {
+  if (!renderer.GetContext()->EnqueueCommandBuffer(
+          std::move(first_command_buffer))) {
+    return std::nullopt;
+  }
+  if (vertical_command_buffer && !renderer.GetContext()->EnqueueCommandBuffer(
+                                     std::move(vertical_command_buffer))) {
+    return std::nullopt;
+  }
+  if (!renderer.GetContext()->EnqueueCommandBuffer(
+          std::move(horizontal_command_buffer))) {
     return std::nullopt;
   }
 
-  // The ping-pong approach requires that each render pass output has the same
-  // size.
-  FML_DCHECK((pass1_out.value().GetRenderTargetSize() ==
-              pass2_out.value().GetRenderTargetSize()) &&
-             (pass2_out.value().GetRenderTargetSize() ==
-              pass3_out.value().GetRenderTargetSize()));
-
-  SamplerDescriptor sampler_desc = MakeSamplerDescriptor(
-      MinMagFilter::kLinear, SamplerAddressMode::kClampToEdge);
+  FML_DCHECK(vertical_pass->GetRenderTargetSize() ==
+             horizontal_pass.value().GetRenderTargetSize());
 
   Entity blur_output_entity = Entity::FromSnapshot(
-      Snapshot{.texture = pass3_out.value().GetRenderTargetTexture(),
-               .transform =
-                   entity.GetTransform() *                                   //
-                   Matrix::MakeScale(1.f / blur_info.source_space_scalar) *  //
-                   Matrix::MakeTranslation(-1 * blur_info.source_space_offset) *
-                   downsample_pass_args.transform *  //
-                   Matrix::MakeScale(1 / downsample_pass_args.effective_scalar),
-               .sampler_descriptor = sampler_desc,
+      Snapshot{.texture = horizontal_pass.value().GetRenderTargetTexture(),
+               .transform = blur_output_transform,
+               .sampler_descriptor = output_sampler,
                .opacity = input_snapshot->opacity,
                .needs_rasterization_for_runtime_effects = true},
       entity.GetBlendMode());
@@ -990,17 +1280,15 @@ Scalar GaussianBlurFilterContents::CalculateBlurRadius(Scalar sigma) {
   return static_cast<Radius>(Sigma(sigma)).radius;
 }
 
-Quad GaussianBlurFilterContents::CalculateUVs(
-    const std::shared_ptr<FilterInput>& filter_input,
-    const Entity& entity,
-    const Rect& source_rect,
-    const ISize& texture_size) {
-  Matrix input_transform = filter_input->GetLocalTransform(entity);
-  Quad coverage_quad = source_rect.GetTransformedPoints(input_transform);
-
+Quad GaussianBlurFilterContents::CalculateUVs(const Rect& source_rect,
+                                              const ISize& texture_size) {
+  // source_rect is already in the snapshot texture's pixel coordinates.
+  // Its scene placement belongs only in the output transform. Applying it
+  // here again shifts translated crops outside [0, 1], causing the sampler
+  // to repeat an edge across valid interior pixels (including background).
   Matrix uv_transform = Matrix::MakeScale(
       {1.0f / texture_size.width, 1.0f / texture_size.height, 1.0f});
-  return uv_transform.Transform(coverage_quad);
+  return source_rect.GetTransformedPoints(uv_transform);
 }
 
 // This function was calculated by observing Skia's behavior. Its blur at 500

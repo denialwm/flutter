@@ -30,6 +30,12 @@ class RenderTargetCache : public RenderTargetAllocator {
   void End() override;
 
   // |RenderTargetAllocator|
+  void ReleaseCachedTargets() override;
+
+  // |RenderTargetAllocator|
+  void AllowLargerTargetForNextRequest() override;
+
+  // |RenderTargetAllocator|
   void DisableCache() override;
 
   // |RenderTargetAllocator|
@@ -74,13 +80,28 @@ class RenderTargetCache : public RenderTargetAllocator {
     uint32_t keep_alive_frame_count;
     RenderTargetConfig config;
     RenderTarget render_target;
+    // Optional short-lived retention of padded glass targets. The normal
+    // per-frame cache still owns all other targets exactly as before.
+    size_t motion_retained_bytes = 0;
+    int64_t motion_last_used_us = 0;
   };
 
   bool CacheEnabled() const;
 
+  // Returns the unused target to reuse for `config`, preferring an exact
+  // size. With `allow_larger`, it may otherwise return the smallest unused
+  // target with the same attachments that contains the size and has at most
+  // twice its area.
+  RenderTargetData* FindReusableTarget(const RenderTargetConfig& config,
+                                       bool allow_larger);
+
   std::vector<RenderTargetData> render_target_data_;
   uint32_t keep_alive_frame_count_;
   uint32_t cache_disabled_count_ = 0;
+  // Frames open: a canvas replayed inside another (a picture snapshot taken
+  // mid-frame) must not mark the outer frame's targets unused.
+  uint32_t frame_depth_ = 0;
+  bool allow_larger_next_request_ = false;
 
   RenderTargetCache(const RenderTargetCache&) = delete;
 

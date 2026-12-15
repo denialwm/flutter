@@ -5,8 +5,11 @@
 #define FML_USED_ON_EMBEDDER
 #define RAPIDJSON_HAS_STDSTRING 1
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <set>
 #include <string>
@@ -102,8 +105,10 @@ extern const intptr_t kPlatformStrongDillSize;
 #endif  // SHELL_ENABLE_METAL
 
 #ifdef SHELL_ENABLE_VULKAN
+#if !SLIMPELLER
 #include "third_party/skia/include/gpu/ganesh/vk/GrVkBackendSurface.h"
 #include "third_party/skia/include/gpu/ganesh/vk/GrVkTypes.h"
+#endif  // !SLIMPELLER
 #endif  // SHELL_ENABLE_VULKAN
 
 const int32_t kFlutterSemanticsNodeIdBatchEnd = -1;
@@ -273,13 +278,80 @@ static FlutterRect DlIRectToFlutterRect(const flutter::DlIRect& dl_rect) {
   return flutter_rect;
 }
 
-// Auxiliary function used to translate rectangles of type FlutterRect to
-// SkIRect.
-static const flutter::DlIRect FlutterRectToDlIRect(FlutterRect flutter_rect) {
-  return flutter::DlIRect::MakeLTRB(static_cast<int32_t>(flutter_rect.left),
-                                    static_cast<int32_t>(flutter_rect.top),
-                                    static_cast<int32_t>(flutter_rect.right),
-                                    static_cast<int32_t>(flutter_rect.bottom));
+static std::vector<FlutterRect> DlRegionToFlutterRects(
+    const std::optional<flutter::DlRegion>& region) {
+  std::vector<FlutterRect> result;
+  if (!region) {
+    return result;
+  }
+  const std::vector<flutter::DlIRect> rects = region->getRects();
+  result.reserve(rects.size());
+  for (const flutter::DlIRect& rect : rects) {
+    result.push_back(DlIRectToFlutterRect(rect));
+  }
+  return result;
+}
+
+// Converts embedder damage conservatively. Floating point bounds are rounded
+// out so that fractional input can never omit a damaged pixel.
+static std::optional<flutter::DlIRect> FlutterRectToDlIRect(
+    FlutterRect flutter_rect) {
+  if (!std::isfinite(flutter_rect.left) || !std::isfinite(flutter_rect.top) ||
+      !std::isfinite(flutter_rect.right) ||
+      !std::isfinite(flutter_rect.bottom) ||
+      flutter_rect.left > flutter_rect.right ||
+      flutter_rect.top > flutter_rect.bottom) {
+    return std::nullopt;
+  }
+
+  const double left = std::floor(flutter_rect.left);
+  const double top = std::floor(flutter_rect.top);
+  const double right = std::ceil(flutter_rect.right);
+  const double bottom = std::ceil(flutter_rect.bottom);
+  constexpr double kMin = std::numeric_limits<int32_t>::min();
+  constexpr double kMax = std::numeric_limits<int32_t>::max();
+  if (left < kMin || top < kMin || right > kMax || bottom > kMax) {
+    return std::nullopt;
+  }
+  return flutter::DlIRect::MakeLTRB(
+      static_cast<int32_t>(left), static_cast<int32_t>(top),
+      static_cast<int32_t>(right), static_cast<int32_t>(bottom));
+}
+
+// Asks the embedder for a backing store's existing damage. Nullopt means the
+// contents are unknown; an empty region means they are complete.
+[[maybe_unused]] static std::optional<flutter::DlRegion> DenialExistingDamage(
+    FlutterFrameBufferWithDamageCallback populate,
+    void* user_data,
+    intptr_t identity) {
+  FlutterDamage existing_damage = {
+      .struct_size = sizeof(FlutterDamage),
+      .num_rects = 0,
+      .damage = nullptr,
+  };
+  populate(user_data, identity, &existing_damage);
+  constexpr size_t kMaxDamageRectCount = 4096;
+  if (existing_damage.struct_size < sizeof(FlutterDamage) ||
+      existing_damage.num_rects > kMaxDamageRectCount ||
+      (existing_damage.num_rects > 0 && existing_damage.damage == nullptr)) {
+    FML_LOG(ERROR) << "Invalid existing damage. Forcing full repaint.";
+    return std::nullopt;
+  }
+  std::vector<flutter::DlIRect> rects;
+  rects.reserve(existing_damage.num_rects);
+  for (size_t i = 0; i < existing_damage.num_rects; i++) {
+    std::optional<flutter::DlIRect> rect =
+        FlutterRectToDlIRect(existing_damage.damage[i]);
+    if (!rect) {
+      FML_LOG(ERROR) << "Invalid existing damage rectangle. Forcing full "
+                        "repaint.";
+      return std::nullopt;
+    }
+    if (!rect->IsEmpty()) {
+      rects.push_back(*rect);
+    }
+  }
+  return flutter::DlRegion(rects);
 }
 
 // We need GL_BGRA8_EXT for creating SkSurfaces from FlutterOpenGLSurfaces
@@ -288,6 +360,7 @@ static const flutter::DlIRect FlutterRectToDlIRect(FlutterRect flutter_rect) {
 #define GL_BGRA8_EXT 0x93A1
 #endif
 
+#if !SLIMPELLER
 static std::optional<SkColorType> FlutterFormatToSkColorType(uint32_t format) {
   switch (format) {
     case GL_BGRA8_EXT:
@@ -300,6 +373,7 @@ static std::optional<SkColorType> FlutterFormatToSkColorType(uint32_t format) {
       return std::nullopt;
   }
 }
+#endif  // !SLIMPELLER
 
 #endif
 
@@ -312,7 +386,8 @@ InferOpenGLPlatformViewCreationCallback(
     std::unique_ptr<flutter::EmbedderExternalViewEmbedder>
         external_view_embedder,
     bool enable_impeller,
-    impeller::Flags impeller_flags) {
+    impeller::Flags impeller_flags,
+    bool fbo_zero_is_no_target) {
 #ifdef SHELL_ENABLE_GL
   if (config->type != kOpenGL) {
     return nullptr;
@@ -331,33 +406,22 @@ InferOpenGLPlatformViewCreationCallback(
     if (present) {
       return present(user_data);
     } else {
-      // Format the frame and buffer damages accordingly. Note that, since the
-      // current compute damage algorithm only returns one rectangle for damage
-      // we are assuming the number of rectangles provided in frame and buffer
-      // damage are always 1. Once the function that computes damage implements
-      // support for multiple damage rectangles, GLPresentInfo should also
-      // contain the number of damage rectangles.
-
-      std::optional<FlutterRect> frame_damage_rect;
-      if (gl_present_info.frame_damage) {
-        frame_damage_rect =
-            DlIRectToFlutterRect(*(gl_present_info.frame_damage));
-      }
-      std::optional<FlutterRect> buffer_damage_rect;
-      if (gl_present_info.buffer_damage) {
-        buffer_damage_rect =
-            DlIRectToFlutterRect(*(gl_present_info.buffer_damage));
-      }
+      std::vector<FlutterRect> frame_damage_rects =
+          DlRegionToFlutterRects(gl_present_info.frame_damage);
+      std::vector<FlutterRect> buffer_damage_rects =
+          DlRegionToFlutterRects(gl_present_info.buffer_damage);
 
       FlutterDamage frame_damage{
           .struct_size = sizeof(FlutterDamage),
-          .num_rects = frame_damage_rect ? size_t{1} : size_t{0},
-          .damage = frame_damage_rect ? &frame_damage_rect.value() : nullptr,
+          .num_rects = frame_damage_rects.size(),
+          .damage =
+              frame_damage_rects.empty() ? nullptr : frame_damage_rects.data(),
       };
       FlutterDamage buffer_damage{
           .struct_size = sizeof(FlutterDamage),
-          .num_rects = buffer_damage_rect ? size_t{1} : size_t{0},
-          .damage = buffer_damage_rect ? &buffer_damage_rect.value() : nullptr,
+          .num_rects = buffer_damage_rects.size(),
+          .damage = buffer_damage_rects.empty() ? nullptr
+                                                : buffer_damage_rects.data(),
       };
 
       // Construct the present information concerning the frame being rendered.
@@ -400,28 +464,57 @@ InferOpenGLPlatformViewCreationCallback(
     }
 
     // Given the FBO's ID, get its existing damage.
-    FlutterDamage existing_damage;
+    FlutterDamage existing_damage = {
+        .struct_size = sizeof(FlutterDamage),
+        .num_rects = 0,
+        .damage = nullptr,
+    };
     populate_existing_damage(user_data, id, &existing_damage);
 
-    std::optional<flutter::DlIRect> existing_damage_rect = std::nullopt;
-
-    // Verify that at least one damage rectangle was provided.
-    if (existing_damage.num_rects <= 0 || existing_damage.damage == nullptr) {
-      FML_LOG(INFO) << "No damage was provided. Forcing full repaint.";
+    std::optional<flutter::DlRegion> existing_damage_region;
+    constexpr size_t kMaxDamageRectCount = 4096;
+    if (existing_damage.struct_size < sizeof(FlutterDamage) ||
+        existing_damage.num_rects > kMaxDamageRectCount ||
+        (existing_damage.num_rects > 0 && existing_damage.damage == nullptr)) {
+      FML_LOG(ERROR) << "Invalid existing damage. Forcing full repaint.";
     } else {
-      existing_damage_rect = flutter::DlIRect();
+      std::vector<flutter::DlIRect> rects;
+      rects.reserve(existing_damage.num_rects);
+      bool valid = true;
       for (size_t i = 0; i < existing_damage.num_rects; i++) {
-        existing_damage_rect = existing_damage_rect->Union(
-            FlutterRectToDlIRect(existing_damage.damage[i]));
+        std::optional<flutter::DlIRect> rect =
+            FlutterRectToDlIRect(existing_damage.damage[i]);
+        if (!rect) {
+          valid = false;
+          break;
+        }
+        if (!rect->IsEmpty()) {
+          rects.push_back(*rect);
+        }
+      }
+      if (valid) {
+        // An empty region is known-valid state and is distinct from nullopt,
+        // which means that the buffer contents are unknown.
+        existing_damage_region = flutter::DlRegion(rects);
+      } else {
+        FML_LOG(ERROR) << "Invalid existing damage rectangle. Forcing full "
+                          "repaint.";
       }
     }
 
     // Pass the information about this FBO to the rendering backend.
     return flutter::GLFBOInfo{
         .fbo_id = static_cast<uint32_t>(id),
-        .existing_damage = existing_damage_rect,
+        .existing_damage = existing_damage_region,
     };
   };
+
+  if (external_view_embedder) {
+    external_view_embedder->SetExistingDamageCallback(
+        [gl_populate_existing_damage](intptr_t framebuffer) {
+          return gl_populate_existing_damage(framebuffer).existing_damage;
+        });
+  }
 
   const FlutterOpenGLRendererConfig* open_gl_config = &config->open_gl;
   std::function<bool()> gl_make_resource_current_callback = nullptr;
@@ -484,7 +577,7 @@ InferOpenGLPlatformViewCreationCallback(
 
   return fml::MakeCopyable(
       [gl_dispatch_table, fbo_reset_after_present, platform_dispatch_table,
-       enable_impeller, impeller_flags,
+       enable_impeller, impeller_flags, fbo_zero_is_no_target,
        external_view_embedder =
            std::move(external_view_embedder)](flutter::Shell& shell) mutable {
         std::shared_ptr<flutter::EmbedderExternalViewEmbedder> view_embedder =
@@ -494,22 +587,28 @@ InferOpenGLPlatformViewCreationCallback(
               shell,                   // delegate
               shell.GetTaskRunners(),  // task runners
               std::make_unique<flutter::EmbedderSurfaceGLImpeller>(
-                  gl_dispatch_table, fbo_reset_after_present, view_embedder,
+                  gl_dispatch_table, fbo_reset_after_present,
+                  fbo_zero_is_no_target, view_embedder,
                   shell.GetShutdownSafeIOTaskRunner(),
                   impeller_flags),      // embedder_surface
               platform_dispatch_table,  // embedder platform dispatch table
               view_embedder             // external view embedder
           );
         }
+#if !SLIMPELLER
         return std::make_unique<flutter::PlatformViewEmbedder>(
             shell,                   // delegate
             shell.GetTaskRunners(),  // task runners
             std::make_unique<flutter::EmbedderSurfaceGLSkia>(
-                gl_dispatch_table, fbo_reset_after_present,
-                view_embedder),       // embedder_surface
-            platform_dispatch_table,  // embedder platform dispatch table
-            view_embedder             // external view embedder
+                gl_dispatch_table, fbo_reset_after_present, view_embedder,
+                fbo_zero_is_no_target),  // embedder_surface
+            platform_dispatch_table,     // embedder platform dispatch table
+            view_embedder                // external view embedder
         );
+#else
+        FML_LOG(FATAL) << "Impeller opt-out unavailable.";
+        return std::unique_ptr<flutter::PlatformViewEmbedder>();
+#endif  // !SLIMPELLER
       });
 #else   // SHELL_ENABLE_GL
   FML_LOG(ERROR) << "This Flutter Engine does not support OpenGL rendering.";
@@ -667,6 +766,53 @@ InferVulkanPlatformViewCreationCallback(
   std::shared_ptr<flutter::EmbedderExternalViewEmbedder> view_embedder =
       std::move(external_view_embedder);
 
+  // Denial: the root surface carries each raster pass to the embedder
+  // without drawing, as the OpenGL root surface does with FBO 0.
+  const FlutterVulkanRendererConfig* vulkan_config = &config->vulkan;
+  std::function<bool()> denial_begin_frame;
+  if (auto begin =
+          SAFE_ACCESS(vulkan_config, denial_begin_frame_callback, nullptr)) {
+    denial_begin_frame = [begin, user_data]() { return begin(user_data); };
+  }
+  std::function<bool(const std::optional<flutter::DlRegion>&,
+                     const std::optional<flutter::DlRegion>&)>
+      denial_present;
+  if (auto present =
+          SAFE_ACCESS(vulkan_config, denial_present_callback, nullptr)) {
+    denial_present = [present, user_data](
+                         const std::optional<flutter::DlRegion>& frame,
+                         const std::optional<flutter::DlRegion>& buffer) {
+      std::vector<FlutterRect> frame_rects = DlRegionToFlutterRects(frame);
+      std::vector<FlutterRect> buffer_rects = DlRegionToFlutterRects(buffer);
+      FlutterPresentInfo info = {
+          .struct_size = sizeof(FlutterPresentInfo),
+          .fbo_id = 0,
+          .frame_damage =
+              {
+                  .struct_size = sizeof(FlutterDamage),
+                  .num_rects = frame_rects.size(),
+                  .damage = frame_rects.empty() ? nullptr : frame_rects.data(),
+              },
+          .buffer_damage =
+              {
+                  .struct_size = sizeof(FlutterDamage),
+                  .num_rects = buffer_rects.size(),
+                  .damage =
+                      buffer_rects.empty() ? nullptr : buffer_rects.data(),
+              },
+      };
+      return present(user_data, &info);
+    };
+  }
+  if (auto populate =
+          SAFE_ACCESS(vulkan_config, denial_populate_existing_damage, nullptr);
+      populate && view_embedder) {
+    view_embedder->SetExistingDamageCallback(
+        [populate, user_data](intptr_t identity) {
+          return DenialExistingDamage(populate, user_data, identity);
+        });
+  }
+
 #if IMPELLER_SUPPORTS_RENDERING
   if (enable_impeller) {
     flutter::EmbedderSurfaceVulkanImpeller::VulkanDispatchTable
@@ -675,6 +821,8 @@ InferVulkanPlatformViewCreationCallback(
                 reinterpret_cast<PFN_vkGetInstanceProcAddr>(proc_addr),
             .get_next_image = vulkan_get_next_image,
             .present_image = vulkan_present_image_callback,
+            .denial_begin_frame = denial_begin_frame,
+            .denial_present = denial_present,
     };
 
     std::unique_ptr<flutter::EmbedderSurfaceVulkanImpeller> embedder_surface =
@@ -703,7 +851,9 @@ InferVulkanPlatformViewCreationCallback(
               std::move(external_view_embedder)  // external view embedder
           );
         });
-  } else {
+  }
+#if !SLIMPELLER
+  else {
     flutter::EmbedderSurfaceVulkan::VulkanDispatchTable vulkan_dispatch_table =
         {
             .get_instance_proc_address =
@@ -739,6 +889,10 @@ InferVulkanPlatformViewCreationCallback(
           );
         });
   }
+#else
+  FML_LOG(ERROR) << "The slim Impeller engine requires Impeller for Vulkan.";
+  return nullptr;
+#endif  // !SLIMPELLER
 #else
   flutter::EmbedderSurfaceVulkan::VulkanDispatchTable vulkan_dispatch_table = {
       .get_instance_proc_address =
@@ -825,7 +979,8 @@ InferPlatformViewCreationCallback(
     std::unique_ptr<flutter::EmbedderExternalViewEmbedder>
         external_view_embedder,
     bool enable_impeller,
-    impeller::Flags impeller_flags) {
+    impeller::Flags impeller_flags,
+    bool fbo_zero_is_no_target) {
   if (config == nullptr) {
     return nullptr;
   }
@@ -834,7 +989,8 @@ InferPlatformViewCreationCallback(
     case kOpenGL:
       return InferOpenGLPlatformViewCreationCallback(
           config, user_data, platform_dispatch_table,
-          std::move(external_view_embedder), enable_impeller, impeller_flags);
+          std::move(external_view_embedder), enable_impeller, impeller_flags,
+          fbo_zero_is_no_target);
     case kSoftware:
       return InferSoftwarePlatformViewCreationCallback(
           config, user_data, platform_dispatch_table,
@@ -853,6 +1009,7 @@ InferPlatformViewCreationCallback(
   return nullptr;
 }
 
+#if !SLIMPELLER
 static sk_sp<SkSurface> MakeSkSurfaceFromBackingStore(
     GrDirectContext* context,
     const FlutterBackingStoreConfig& config,
@@ -993,6 +1150,8 @@ static sk_sp<SkSurface> MakeSkSurfaceFromBackingStore(
 #endif
 }
 
+#endif  // !SLIMPELLER
+
 static sk_sp<SkSurface> MakeSkSurfaceFromBackingStore(
     GrDirectContext* context,
     const FlutterBackingStoreConfig& config,
@@ -1082,6 +1241,7 @@ static sk_sp<SkSurface> MakeSkSurfaceFromBackingStore(
   return surface;
 }
 
+#if !SLIMPELLER
 static sk_sp<SkSurface> MakeSkSurfaceFromBackingStore(
     GrDirectContext* context,
     const FlutterBackingStoreConfig& config,
@@ -1127,6 +1287,7 @@ static sk_sp<SkSurface> MakeSkSurfaceFromBackingStore(
   return nullptr;
 #endif
 }
+#endif  // !SLIMPELLER
 
 #if defined(SHELL_ENABLE_GL) && defined(IMPELLER_SUPPORTS_RENDERING)
 static std::optional<impeller::PixelFormat> FlutterFormatToImpellerPixelFormat(
@@ -1136,6 +1297,10 @@ static std::optional<impeller::PixelFormat> FlutterFormatToImpellerPixelFormat(
       return impeller::PixelFormat::kB8G8R8A8UNormInt;
     case GL_RGBA8:
       return impeller::PixelFormat::kR8G8B8A8UNormInt;
+    case GL_RGB10_A2:
+      return impeller::PixelFormat::kR10G10B10A2UNormInt;
+    case GL_RGBA16F:
+      return impeller::PixelFormat::kR16G16B16A16Float;
     default:
       FML_LOG(ERROR) << "Cannot convert format " << format
                      << " to impeller::PixelFormat.";
@@ -1160,7 +1325,12 @@ MakeRenderTargetFromBackingStoreImpeller(
 
   const auto& gl_context =
       impeller::ContextGLES::Cast(*aiks_context->GetContext());
-  const bool implicit_msaa = aiks_context->GetContext()
+  // Denial's negative render views wrap compositor-owned, persistent,
+  // single-sample FBOs. Describing those FBOs as multisample would both add
+  // unnecessary resolve work and make LoadAction::kLoad unable to preserve
+  // their previous color contents during a partial repaint.
+  const bool implicit_msaa = config.view_id >= kFlutterImplicitViewId &&
+                             aiks_context->GetContext()
                                  ->GetCapabilities()
                                  ->SupportsImplicitResolvingMSAA();
   const auto size = impeller::ISize(config.size.width, config.size.height);
@@ -1180,8 +1350,45 @@ MakeRenderTargetFromBackingStoreImpeller(
   color0_tex.storage_mode = impeller::StorageMode::kDevicePrivate;
 
   impeller::ColorAttachment color0;
-  color0.texture = impeller::TextureGLES::WrapFBO(
-      gl_context.GetReactor(), color0_tex, framebuffer->name);
+  if (config.view_id < kFlutterImplicitViewId) {
+    // Denial's output FBOs are persistent and always have a level-zero color
+    // texture. Expose that texture to Impeller so backdrop reads can stay on
+    // the output target instead of allocating and copying a full-size
+    // intermediate surface. The compositor retains ownership of both names.
+    const auto& gl = gl_context.GetReactor()->GetProcTable();
+    gl.BindFramebuffer(GL_FRAMEBUFFER, framebuffer->name);
+    GLint attachment_type = GL_NONE;
+    GLint attachment_name = GL_NONE;
+    GLint attachment_level = -1;
+    gl.GetFramebufferAttachmentParameteriv(
+        GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+        GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &attachment_type);
+    if (attachment_type == GL_TEXTURE) {
+      gl.GetFramebufferAttachmentParameteriv(
+          GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+          GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &attachment_name);
+      gl.GetFramebufferAttachmentParameteriv(
+          GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+          GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL, &attachment_level);
+    }
+    if (attachment_name <= GL_NONE || attachment_level != 0) {
+      FML_LOG(ERROR) << "Denial output FBO " << framebuffer->name
+                     << " has no level-zero color texture.";
+      return nullptr;
+    }
+    color0_tex.usage = impeller::TextureUsage::kRenderTarget |
+                       impeller::TextureUsage::kShaderRead;
+    color0.texture = impeller::TextureGLES::WrapFBOTexture(
+        gl_context.GetReactor(), color0_tex, framebuffer->name,
+        attachment_name);
+  } else {
+    color0.texture = impeller::TextureGLES::WrapFBO(
+        gl_context.GetReactor(), color0_tex, framebuffer->name);
+  }
+  if (!color0.texture) {
+    FML_LOG(ERROR) << "Could not wrap embedder supplied OpenGL framebuffer.";
+    return nullptr;
+  }
   color0.clear_color = impeller::Color::DarkSlateGray();
   color0.load_action = impeller::LoadAction::kClear;
   if (implicit_msaa) {
@@ -1311,6 +1518,7 @@ MakeRenderTargetFromBackingStoreImpeller(
 #endif
 }
 
+#if !SLIMPELLER
 static sk_sp<SkSurface> MakeSkSurfaceFromBackingStore(
     GrDirectContext* context,
     const FlutterBackingStoreConfig& config,
@@ -1361,6 +1569,7 @@ static sk_sp<SkSurface> MakeSkSurfaceFromBackingStore(
   return nullptr;
 #endif
 }
+#endif  // !SLIMPELLER
 
 static std::unique_ptr<flutter::EmbedderRenderTarget>
 MakeRenderTargetFromSkSurface(
@@ -1385,6 +1594,45 @@ MakeRenderTargetFromSkSurface(FlutterBackingStore backing_store,
   return MakeRenderTargetFromSkSurface(backing_store, std::move(skia_surface),
                                        std::move(on_release), nullptr, nullptr);
 }
+
+#if defined(SHELL_ENABLE_VULKAN) && defined(IMPELLER_SUPPORTS_RENDERING)
+namespace {
+
+// A Denial output backing store with the Vulkan renderer. The scene composer
+// draws every output frame into its own import of the target, so the engine
+// never draws into it: the target only names the backing store in the
+// frame's presentation. Its user data is the embedder's identity of the
+// target, which existing damage is asked for by.
+class DenialDescribedRenderTarget final : public flutter::EmbedderRenderTarget {
+ public:
+  DenialDescribedRenderTarget(
+      FlutterBackingStore backing_store,
+      fml::closure on_release,
+      flutter::DlISize size,
+      std::shared_ptr<impeller::AiksContext> aiks_context)
+      : EmbedderRenderTarget(backing_store, std::move(on_release)),
+        size_(size),
+        aiks_context_(std::move(aiks_context)) {}
+
+  sk_sp<SkSurface> GetSkiaSurface() const override { return nullptr; }
+
+  impeller::RenderTarget* GetImpellerRenderTarget() const override {
+    return nullptr;
+  }
+
+  std::shared_ptr<impeller::AiksContext> GetAiksContext() const override {
+    return aiks_context_;
+  }
+
+  flutter::DlISize GetRenderTargetSize() const override { return size_; }
+
+ private:
+  flutter::DlISize size_;
+  std::shared_ptr<impeller::AiksContext> aiks_context_;
+};
+
+}  // namespace
+#endif  // SHELL_ENABLE_VULKAN && IMPELLER_SUPPORTS_RENDERING
 
 static std::unique_ptr<flutter::EmbedderRenderTarget>
 CreateEmbedderRenderTarget(
@@ -1433,11 +1681,13 @@ CreateEmbedderRenderTarget(
     case kFlutterBackingStoreTypeOpenGL: {
       switch (backing_store.open_gl.type) {
         case kFlutterOpenGLTargetTypeTexture: {
+#if !SLIMPELLER
           auto skia_surface = MakeSkSurfaceFromBackingStore(
               context, config, &backing_store.open_gl.texture);
           render_target = MakeRenderTargetFromSkSurface(
               backing_store, std::move(skia_surface),
               collect_callback.Release());
+#endif  // !SLIMPELLER
           break;
         }
         case kFlutterOpenGLTargetTypeFramebuffer: {
@@ -1446,7 +1696,9 @@ CreateEmbedderRenderTarget(
                 backing_store, collect_callback.Release(), aiks_context, config,
                 &backing_store.open_gl.framebuffer);
             break;
-          } else {
+          }
+#if !SLIMPELLER
+          else {
             auto skia_surface = MakeSkSurfaceFromBackingStore(
                 context, config, &backing_store.open_gl.framebuffer);
             render_target = MakeRenderTargetFromSkSurface(
@@ -1454,9 +1706,14 @@ CreateEmbedderRenderTarget(
                 collect_callback.Release());
             break;
           }
+#else
+          FML_LOG(FATAL) << "Impeller opt-out unavailable.";
+          break;
+#endif  // !SLIMPELLER
         }
 
         case kFlutterOpenGLTargetTypeSurface: {
+#if !SLIMPELLER
           auto on_make_current =
               [callback = backing_store.open_gl.surface.make_current_callback,
                context = backing_store.open_gl.surface.user_data]()
@@ -1475,12 +1732,16 @@ CreateEmbedderRenderTarget(
             return {ok, invalidate_api_state};
           };
 
+#endif  // !SLIMPELLER
+
           if (enable_impeller) {
             // TODO(https://github.com/flutter/flutter/issues/151670): Implement
             //  GL Surface backing stores for Impeller.
             FML_LOG(ERROR) << "Unimplemented";
             break;
-          } else {
+          }
+#if !SLIMPELLER
+          else {
             auto skia_surface = MakeSkSurfaceFromBackingStore(
                 context, config, &backing_store.open_gl.surface);
 
@@ -1489,6 +1750,10 @@ CreateEmbedderRenderTarget(
                 collect_callback.Release(), on_make_current, on_clear_current);
             break;
           }
+#else
+          FML_LOG(FATAL) << "Impeller opt-out unavailable.";
+          break;
+#endif  // !SLIMPELLER
         }
       }
       break;
@@ -1513,25 +1778,51 @@ CreateEmbedderRenderTarget(
         render_target = MakeRenderTargetFromBackingStoreImpeller(
             backing_store, collect_callback.Release(), aiks_context, config,
             &backing_store.metal);
-      } else {
+      }
+#if !SLIMPELLER
+      else {
         auto skia_surface = MakeSkSurfaceFromBackingStore(context, config,
                                                           &backing_store.metal);
         render_target = MakeRenderTargetFromSkSurface(
             backing_store, std::move(skia_surface), collect_callback.Release());
       }
+#endif  // !SLIMPELLER
       break;
     }
     case kFlutterBackingStoreTypeVulkan: {
       if (enable_impeller) {
+#if defined(SHELL_ENABLE_VULKAN) && defined(IMPELLER_SUPPORTS_RENDERING)
+        // Denial output views only: the scene composer draws them into its
+        // own import of the target, so the image handle is not used.
+        if (config.view_id < kFlutterImplicitViewId &&
+            backing_store.vulkan.image != nullptr) {
+          fml::closure release = collect_callback.Release();
+          if (auto destruction = backing_store.vulkan.destruction_callback) {
+            release = [release, destruction,
+                       user_data = backing_store.vulkan.user_data]() {
+              destruction(user_data);
+              release();
+            };
+          }
+          render_target = std::make_unique<DenialDescribedRenderTarget>(
+              backing_store, std::move(release),
+              flutter::DlISize(config.size.width, config.size.height),
+              aiks_context);
+          break;
+        }
+#endif  // SHELL_ENABLE_VULKAN && IMPELLER_SUPPORTS_RENDERING
         FML_LOG(ERROR) << "Unimplemented";
         break;
-      } else {
+      }
+#if !SLIMPELLER
+      else {
         auto skia_surface = MakeSkSurfaceFromBackingStore(
             context, config, &backing_store.vulkan);
         render_target = MakeRenderTargetFromSkSurface(
             backing_store, std::move(skia_surface), collect_callback.Release());
         break;
       }
+#endif  // !SLIMPELLER
     }
   };
 
@@ -2305,6 +2596,10 @@ FlutterEngineResult FlutterEngineInitialize(size_t version,
     return LOG_EMBEDDER_ERROR(kInvalidArguments,
                               "Compositor arguments were invalid.");
   }
+  // The rasterizer owns the view embedder for the engine's life; Denial's
+  // scene composer is installed on it through raster tasks.
+  flutter::EmbedderExternalViewEmbedder* denial_view_embedder =
+      external_view_embedder_result.value().get();
 
   flutter::PlatformViewEmbedder::PlatformDispatchTable platform_dispatch_table =
       {
@@ -2321,11 +2616,13 @@ FlutterEngineResult FlutterEngineInitialize(size_t version,
   impeller_flags.use_sdfs = settings.impeller_use_sdfs;
   impeller_flags.top_left_default_framebuffer_origin =
       settings.impeller_top_left_default_framebuffer_origin;
+  impeller_flags.float_color = settings.denial_float_color;
 
   auto on_create_platform_view = InferPlatformViewCreationCallback(
       config, user_data, platform_dispatch_table,
       std::move(external_view_embedder_result.value()),
-      settings.enable_impeller, impeller_flags);
+      settings.enable_impeller, impeller_flags,
+      settings.denial_gl_fbo_zero_is_no_target);
 
   if (!on_create_platform_view) {
     return LOG_EMBEDDER_ERROR(
@@ -2408,6 +2705,10 @@ FlutterEngineResult FlutterEngineInitialize(size_t version,
       };
       external_texture_resolver = std::make_unique<ExternalTextureResolver>(
           external_texture_vulkan_callback);
+    }
+    if (SAFE_ACCESS(vulkan_config, denial_present_callback, nullptr) !=
+        nullptr) {
+      external_texture_resolver->EnableDenialComposerTextures();
     }
   }
 #endif
@@ -2516,6 +2817,8 @@ FlutterEngineResult FlutterEngineInitialize(size_t version,
       on_create_rasterizer,                 //
       std::move(external_texture_resolver)  //
   );
+
+  embedder_engine->SetDenialViewEmbedder(denial_view_embedder);
 
   // Release the ownership of the embedder engine to the caller.
   *engine_out = reinterpret_cast<FLUTTER_API_SYMBOL(FlutterEngine)>(
@@ -3732,6 +4035,379 @@ FlutterEngineResult FlutterEngineScheduleFrame(FLUTTER_API_SYMBOL(FlutterEngine)
              : LOG_EMBEDDER_ERROR(kInvalidArguments,
                                   "Could not schedule frame.");
 }
+
+FLUTTER_EXPORT
+FlutterEngineResult DenialFlutterEngineRequestFrameForExternalTextures(
+    FLUTTER_API_SYMBOL(FlutterEngine) engine) {
+  if (engine == nullptr) {
+    return LOG_EMBEDDER_ERROR(kInvalidArguments, "Invalid engine handle.");
+  }
+
+  return reinterpret_cast<flutter::EmbedderEngine*>(engine)
+                 ->RequestFrameForExternalTextures()
+             ? kSuccess
+             : LOG_EMBEDDER_ERROR(
+                   kInternalInconsistency,
+                   "Could not request Denial external-texture frame.");
+}
+
+FLUTTER_EXPORT
+FlutterEngineResult DenialFlutterEngineScheduleFrameForExternalTextures(
+    FLUTTER_API_SYMBOL(FlutterEngine) engine,
+    const int64_t* texture_identifiers,
+    size_t texture_count) {
+  if (engine == nullptr || texture_identifiers == nullptr ||
+      texture_count == 0) {
+    return LOG_EMBEDDER_ERROR(
+        kInvalidArguments,
+        "Invalid Denial external-texture frame transaction.");
+  }
+  std::vector<int64_t> textures;
+  textures.reserve(texture_count);
+  for (size_t index = 0; index < texture_count; index++) {
+    if (texture_identifiers[index] == 0) {
+      return LOG_EMBEDDER_ERROR(kInvalidArguments,
+                                "Invalid texture identifier.");
+    }
+    textures.push_back(texture_identifiers[index]);
+  }
+  return reinterpret_cast<flutter::EmbedderEngine*>(engine)
+                 ->ScheduleFrameForExternalTextures(std::move(textures))
+             ? kSuccess
+             : LOG_EMBEDDER_ERROR(
+                   kInternalInconsistency,
+                   "Could not schedule Denial external-texture frame.");
+}
+
+FLUTTER_EXPORT
+FlutterEngineResult DenialFlutterEngineSetTextureDamage(
+    FLUTTER_API_SYMBOL(FlutterEngine) engine,
+    const DenialFlutterTextureDamage* damage,
+    size_t count) {
+  if (engine == nullptr || (damage == nullptr && count != 0)) {
+    return LOG_EMBEDDER_ERROR(kInvalidArguments,
+                              "Invalid Denial texture damage.");
+  }
+  std::vector<std::pair<int64_t, std::vector<flutter::DlRect>>> textures;
+  textures.reserve(count);
+  for (size_t index = 0; index < count; index++) {
+    const auto& item = damage[index];
+    if (item.struct_size != sizeof(DenialFlutterTextureDamage) ||
+        item.texture_id == 0 || (item.rects == nullptr && item.rect_count)) {
+      return LOG_EMBEDDER_ERROR(kInvalidArguments,
+                                "Invalid Denial texture damage.");
+    }
+    std::vector<flutter::DlRect> rects;
+    rects.reserve(item.rect_count);
+    for (size_t rect = 0; rect < item.rect_count; rect++) {
+      const double* xywh = item.rects + rect * 4;
+      if (!std::isfinite(xywh[0]) || !std::isfinite(xywh[1]) ||
+          !std::isfinite(xywh[2]) || !std::isfinite(xywh[3]) || xywh[2] < 0 ||
+          xywh[3] < 0) {
+        return LOG_EMBEDDER_ERROR(kInvalidArguments,
+                                  "Invalid Denial texture damage rect.");
+      }
+      rects.push_back(
+          flutter::DlRect::MakeXYWH(xywh[0], xywh[1], xywh[2], xywh[3]));
+    }
+    textures.emplace_back(item.texture_id, std::move(rects));
+  }
+  if (textures.empty()) {
+    return kSuccess;
+  }
+  return reinterpret_cast<flutter::EmbedderEngine*>(engine)
+                 ->SetTextureFrameDamage(std::move(textures))
+             ? kSuccess
+             : LOG_EMBEDDER_ERROR(kInternalInconsistency,
+                                  "Could not set Denial texture damage.");
+}
+
+namespace {
+
+constexpr size_t kMaximumDenialRenderOutputCount = 128;
+constexpr size_t kMaximumDenialRenderTargetDimension = 32768;
+
+static std::optional<flutter::DlMatrix> ToDenialRenderOutputTransform(
+    const FlutterTransformation& transform) {
+  // clang-format off
+  flutter::DlMatrix matrix(
+      transform.scaleX, transform.skewY,  0.0f, transform.pers0,
+      transform.skewX, transform.scaleY, 0.0f, transform.pers1,
+      0.0f,            0.0f,             1.0f, 0.0f,
+      transform.transX, transform.transY, 0.0f, transform.pers2
+  );
+  // clang-format on
+  if (!matrix.IsFinite() || matrix.HasPerspective() || !matrix.IsInvertible()) {
+    return std::nullopt;
+  }
+  return matrix;
+}
+
+}  // namespace
+
+static FlutterEngineResult RenderDenialOutputs(
+    FLUTTER_API_SYMBOL(FlutterEngine) engine,
+    const int64_t* render_view_ids,
+    size_t render_view_count,
+    const int64_t* texture_identifiers,
+    size_t texture_count,
+    bool rebuild_scene,
+    uint64_t frame_start_time_nanos,
+    uint64_t frame_target_time_nanos,
+    fml::closure on_begin,
+    fml::closure on_complete) {
+  if (engine == nullptr || render_view_ids == nullptr ||
+      render_view_count == 0 ||
+      render_view_count > kMaximumDenialRenderOutputCount ||
+      (texture_identifiers == nullptr && texture_count != 0) ||
+      frame_start_time_nanos > frame_target_time_nanos ||
+      frame_target_time_nanos >
+          static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    return LOG_EMBEDDER_ERROR(kInvalidArguments,
+                              "Invalid Denial output-render transaction.");
+  }
+
+  std::set<int64_t> unique_render_views;
+  std::vector<int64_t> render_views;
+  render_views.reserve(render_view_count);
+  for (size_t index = 0; index < render_view_count; index++) {
+    const int64_t view_id = render_view_ids[index];
+    if (view_id >= 0 || !unique_render_views.insert(view_id).second) {
+      return LOG_EMBEDDER_ERROR(kInvalidArguments,
+                                "Invalid Denial render-view identifier.");
+    }
+    render_views.push_back(view_id);
+  }
+
+  std::set<int64_t> unique_textures;
+  std::vector<int64_t> textures;
+  textures.reserve(texture_count);
+  for (size_t index = 0; index < texture_count; index++) {
+    const int64_t texture_id = texture_identifiers[index];
+    if (texture_id == 0 || !unique_textures.insert(texture_id).second) {
+      return LOG_EMBEDDER_ERROR(kInvalidArguments,
+                                "Invalid Denial texture identifier.");
+    }
+    textures.push_back(texture_id);
+  }
+
+  return reinterpret_cast<flutter::EmbedderEngine*>(engine)->RenderOutputs(
+             std::move(render_views), std::move(textures), rebuild_scene,
+             frame_start_time_nanos, frame_target_time_nanos,
+             std::move(on_begin), std::move(on_complete))
+             ? kSuccess
+             : LOG_EMBEDDER_ERROR(
+                   kInternalInconsistency,
+                   "Could not authorize Denial output-render transaction.");
+}
+
+FLUTTER_EXPORT
+FlutterEngineResult DenialFlutterEngineRenderOutputs(
+    FLUTTER_API_SYMBOL(FlutterEngine) engine,
+    const int64_t* render_view_ids,
+    size_t render_view_count,
+    const int64_t* texture_identifiers,
+    size_t texture_count,
+    bool rebuild_scene,
+    uint64_t frame_start_time_nanos,
+    uint64_t frame_target_time_nanos) {
+  return RenderDenialOutputs(engine, render_view_ids, render_view_count,
+                             texture_identifiers, texture_count, rebuild_scene,
+                             frame_start_time_nanos, frame_target_time_nanos,
+                             {}, {});
+}
+
+FLUTTER_EXPORT
+FlutterEngineResult DenialFlutterEngineRenderOutputsWithCompletion(
+    FLUTTER_API_SYMBOL(FlutterEngine) engine,
+    const int64_t* render_view_ids,
+    size_t render_view_count,
+    const int64_t* texture_identifiers,
+    size_t texture_count,
+    bool rebuild_scene,
+    uint64_t frame_start_time_nanos,
+    uint64_t frame_target_time_nanos,
+    uint64_t transaction_id,
+    DenialFlutterRenderCompletionCallback on_complete,
+    void* user_data) {
+  if (transaction_id == 0 || on_complete == nullptr) {
+    return LOG_EMBEDDER_ERROR(kInvalidArguments,
+                              "Invalid Denial render completion ticket.");
+  }
+  return RenderDenialOutputs(
+      engine, render_view_ids, render_view_count, texture_identifiers,
+      texture_count, rebuild_scene, frame_start_time_nanos,
+      frame_target_time_nanos,
+      [transaction_id, on_complete, user_data] {
+        on_complete(transaction_id, false, user_data);
+      },
+      [transaction_id, on_complete, user_data] {
+        on_complete(transaction_id, true, user_data);
+      });
+}
+
+FLUTTER_EXPORT
+FlutterEngineResult DenialFlutterEngineSetRenderOutputs(
+    FLUTTER_API_SYMBOL(FlutterEngine) engine,
+    const DenialFlutterRenderOutput* outputs,
+    size_t output_count) {
+  if (engine == nullptr || (outputs == nullptr && output_count != 0) ||
+      output_count > kMaximumDenialRenderOutputCount) {
+    return LOG_EMBEDDER_ERROR(kInvalidArguments,
+                              "Invalid Denial render-output snapshot.");
+  }
+
+  std::vector<flutter::DenialRenderOutput> render_outputs;
+  render_outputs.reserve(output_count);
+  std::set<int64_t> render_view_ids;
+  std::optional<uint64_t> configuration_generation;
+  for (size_t index = 0; index < output_count; index++) {
+    const auto& output = outputs[index];
+    const auto transform =
+        ToDenialRenderOutputTransform(output.source_to_target_transform);
+    const bool finite_source = std::isfinite(output.source_physical_x) &&
+                               std::isfinite(output.source_physical_y) &&
+                               std::isfinite(output.source_physical_width) &&
+                               std::isfinite(output.source_physical_height);
+    if (output.struct_size < sizeof(DenialFlutterRenderOutput) ||
+        output.render_view_id >= 0 ||
+        !render_view_ids.insert(output.render_view_id).second ||
+        output.configuration_generation == 0 || !finite_source ||
+        output.source_physical_x < 0.0 || output.source_physical_y < 0.0 ||
+        output.source_physical_width <= 0.0 ||
+        output.source_physical_height <= 0.0 || output.target_width == 0 ||
+        output.target_height == 0 ||
+        output.target_width > kMaximumDenialRenderTargetDimension ||
+        output.target_height > kMaximumDenialRenderTargetDimension ||
+        output.scale_120 == 0 || !transform.has_value()) {
+      return LOG_EMBEDDER_ERROR(kInvalidArguments,
+                                "Invalid Denial render-output entry.");
+    }
+    if (configuration_generation.has_value() &&
+        configuration_generation.value() != output.configuration_generation) {
+      return LOG_EMBEDDER_ERROR(
+          kInvalidArguments,
+          "Denial render outputs span multiple configuration generations.");
+    }
+    configuration_generation = output.configuration_generation;
+
+    render_outputs.push_back({
+        .render_view_id = output.render_view_id,
+        .configuration_generation = output.configuration_generation,
+        .source_physical_bounds = flutter::DlRect::MakeXYWH(
+            output.source_physical_x, output.source_physical_y,
+            output.source_physical_width, output.source_physical_height),
+        .target_size =
+            flutter::DlISize(static_cast<int32_t>(output.target_width),
+                             static_cast<int32_t>(output.target_height)),
+        .scale_120 = output.scale_120,
+        .source_to_target_transform = transform.value(),
+    });
+  }
+
+  return reinterpret_cast<flutter::EmbedderEngine*>(engine)->SetRenderOutputs(
+             std::move(render_outputs))
+             ? kSuccess
+             : LOG_EMBEDDER_ERROR(
+                   kInternalInconsistency,
+                   "Could not install Denial render-output snapshot.");
+}
+
+FLUTTER_EXPORT
+FlutterEngineResult DenialFlutterEngineSetSceneChangeCallback(
+    FLUTTER_API_SYMBOL(FlutterEngine) engine,
+    DenialFlutterSceneChangeCallback callback,
+    void* user_data) {
+  if (engine == nullptr || callback == nullptr) {
+    return LOG_EMBEDDER_ERROR(kInvalidArguments,
+                              "Invalid Denial scene-change callback.");
+  }
+  return reinterpret_cast<flutter::EmbedderEngine*>(engine)
+                 ->SetDenialSceneChangeCallback(
+                     [callback, user_data](int64_t render_view_id,
+                                           bool scene_changed) {
+                       callback(render_view_id, scene_changed, user_data);
+                     })
+             ? kSuccess
+             : LOG_EMBEDDER_ERROR(
+                   kInternalInconsistency,
+                   "Could not install the Denial scene-change callback.");
+}
+
+#ifdef SHELL_ENABLE_GL
+FLUTTER_EXPORT
+FlutterEngineResult DenialFlutterEngineSetExternalTexturePresentationCallback(
+    FLUTTER_API_SYMBOL(FlutterEngine) engine,
+    DenialFlutterExternalTexturePresentationCallback callback,
+    void* user_data) {
+  if (engine == nullptr || callback == nullptr) {
+    return LOG_EMBEDDER_ERROR(
+        kInvalidArguments, "Invalid external-texture presentation callback.");
+  }
+  auto presentation_callback =
+      [callback, user_data](int64_t id,
+                            DenialFlutterExternalTexturePresentation* result) {
+        return callback(user_data, id, result);
+      };
+  return reinterpret_cast<flutter::EmbedderEngine*>(engine)
+                 ->SetExternalTexturePresentationCallback(
+                     std::move(presentation_callback))
+             ? kSuccess
+             : LOG_EMBEDDER_ERROR(
+                   kInternalInconsistency,
+                   "Could not install texture presentation callback.");
+}
+
+FlutterEngineResult DenialFlutterEngineSetSceneComposer(
+    FLUTTER_API_SYMBOL(FlutterEngine) engine,
+    const DenialFlutterSceneComposer* composer) {
+  if (engine == nullptr) {
+    return LOG_EMBEDDER_ERROR(kInvalidArguments, "Engine handle was invalid.");
+  }
+  if (composer == nullptr || SAFE_ACCESS(composer, begin, nullptr) == nullptr ||
+      SAFE_ACCESS(composer, acquire_writer, nullptr) == nullptr ||
+      SAFE_ACCESS(composer, stage, nullptr) == nullptr ||
+      SAFE_ACCESS(composer, drop_engine_ref, nullptr) == nullptr ||
+      SAFE_ACCESS(composer, cancel, nullptr) == nullptr ||
+      SAFE_ACCESS(composer, prepare_gles_read, nullptr) == nullptr ||
+      SAFE_ACCESS(composer, pin_backdrop, nullptr) == nullptr) {
+    return LOG_EMBEDDER_ERROR(kInvalidArguments,
+                              "Denial scene composer callbacks absent.");
+  }
+  // Callbacks past the embedder's struct size are absent.
+  DenialFlutterSceneComposer installed = {};
+  std::memcpy(&installed, composer,
+              std::min(composer->struct_size, sizeof(installed)));
+  installed.struct_size = sizeof(installed);
+  return reinterpret_cast<flutter::EmbedderEngine*>(engine)
+                 ->SetDenialSceneComposer(installed)
+             ? kSuccess
+             : LOG_EMBEDDER_ERROR(kInternalInconsistency,
+                                  "Could not install the scene composer.");
+}
+
+FlutterEngineResult DenialFlutterEngineSetExternalTextureGlStateCallback(
+    FLUTTER_API_SYMBOL(FlutterEngine) engine,
+    DenialFlutterExternalTextureGlStateCallback callback,
+    void* user_data) {
+  if (engine == nullptr || callback == nullptr) {
+    return LOG_EMBEDDER_ERROR(
+        kInvalidArguments,
+        "Invalid Denial external-texture GL state callback.");
+  }
+  auto gl_state_callback = [callback, user_data](int64_t texture_identifier) {
+    return callback(user_data, texture_identifier);
+  };
+  return reinterpret_cast<flutter::EmbedderEngine*>(engine)
+                 ->SetExternalTextureGlStateCallback(
+                     std::move(gl_state_callback))
+             ? kSuccess
+             : LOG_EMBEDDER_ERROR(
+                   kInternalInconsistency,
+                   "Could not install Denial external-texture GL state "
+                   "callback.");
+}
+#endif
 
 FlutterEngineResult FlutterEngineSetNextFrameCallback(
     FLUTTER_API_SYMBOL(FlutterEngine) engine,

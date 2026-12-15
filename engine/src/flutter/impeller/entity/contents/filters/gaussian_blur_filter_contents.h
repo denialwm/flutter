@@ -58,10 +58,10 @@ LerpHackResult LerpHackKernelSamples(const KernelSamples& samples);
 //
 // ## Implementation notes
 //
-// The blur is implemented as a three-pass process:
-// 1. A downsampling pass. This is used for performance optimization on large
-//    blurs.
-// 2. A Y-direction blur pass (in canvas coordinates).
+// The blur is implemented as a separable process:
+// 1. The input is downsampled when beneficial. On GLES, moderate unbounded
+//    blurs fuse this work into the Y-direction blur.
+// 2. A Y-direction blur pass (in canvas coordinates), unless fused above.
 // 3. An X-direction blur pass (in canvas coordinates).
 //
 // ### Lerp Hack
@@ -98,9 +98,18 @@ class GaussianBlurFilterContents final : public FilterContents {
                                       Entity::TileMode tile_mode,
                                       std::optional<Rect> bounds,
                                       BlurStyle mask_blur_style,
-                                      const Geometry* mask_geometry = nullptr);
+                                      const Geometry* mask_geometry = nullptr,
+                                      Scalar downsample_scale = 1.0f);
 
   std::optional<Rect> GetBounds() const { return bounds_; }
+
+  /// Declares that the caller consumes each result before any other blur
+  /// renders. Every pass may then render into the shared BlurWorkspace
+  /// instead of allocating targets sized by the input. The result is a
+  /// sample-bounded snapshot, so it must be rendered again for each use.
+  void SetResultIsTransient(bool transient) {
+    result_is_transient_ = transient;
+  }
   Scalar GetSigmaX() const { return sigma_.x; }
   Scalar GetSigmaY() const { return sigma_.y; }
 
@@ -119,20 +128,15 @@ class GaussianBlurFilterContents final : public FilterContents {
   /// kernel size).
   static Scalar CalculateBlurRadius(Scalar sigma);
 
-  /// Calculate the UV coordinates for rendering the filter_input.
-  /// @param filter_input The FilterInput that should be rendered.
-  /// @param entity The associated entity for the filter_input.
-  /// @param source_rect The rect in source coordinates to convert to uvs.
-  /// @param texture_size The rect to convert in source coordinates.
-  static Quad CalculateUVs(const std::shared_ptr<FilterInput>& filter_input,
-                           const Entity& entity,
-                           const Rect& source_rect,
-                           const ISize& texture_size);
+  /// Convert a snapshot texture's pixel rectangle to normalized UVs.
+  /// Scene placement must not affect these coordinates. Padding outside the
+  /// texture remains outside [0, 1] for the configured sampler tile mode.
+  static Quad CalculateUVs(const Rect& source_rect, const ISize& texture_size);
 
   /// Calculate the scale factor for the downsample pass given a sigma value.
   ///
   /// Visible for testing.
-  static Scalar CalculateScale(Scalar sigma);
+  static Scalar CalculateScale(Scalar sigma, Scalar downsample_scale = 1.0f);
 
   /// Scales down the sigma value to match Skia's behavior.
   ///
@@ -158,6 +162,8 @@ class GaussianBlurFilterContents final : public FilterContents {
   const std::optional<Rect> bounds_ = std::nullopt;
   const BlurStyle mask_blur_style_;
   const Geometry* mask_geometry_ = nullptr;
+  const Scalar downsample_scale_ = 1.0f;
+  bool result_is_transient_ = false;
 };
 
 }  // namespace impeller

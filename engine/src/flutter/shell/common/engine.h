@@ -458,6 +458,9 @@ class Engine final : public RuntimeDelegate {
   ///
   fml::TaskRunnerAffineWeakPtr<Engine> GetWeakPtr() const;
 
+  void SetDenialRenderTransaction(
+      std::shared_ptr<DenialRenderTransaction> transaction);
+
   //----------------------------------------------------------------------------
   /// @brief      Moves the root isolate to the `DartIsolate::Phase::Running`
   ///             phase on a successful call to this method.
@@ -1016,6 +1019,9 @@ class Engine final : public RuntimeDelegate {
   ///             from the platform thread.
   ///
   void ShutdownPlatformIsolates();
+
+  /// Drains asynchronous image decoding and texture uploads during shutdown.
+  void DrainPendingImageTasks(fml::closure completion);
 
   //--------------------------------------------------------------------------
   /// @brief      Flushes the microtask queue of the root isolate.

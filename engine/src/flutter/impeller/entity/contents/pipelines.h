@@ -31,6 +31,8 @@
 #include "impeller/entity/framebuffer_blend.frag.h"
 #include "impeller/entity/framebuffer_blend.vert.h"
 #include "impeller/entity/gaussian.frag.h"
+#include "impeller/entity/glass.frag.h"
+#include "impeller/entity/glass.vert.h"
 #include "impeller/entity/glyph_atlas.frag.h"
 #include "impeller/entity/glyph_atlas.vert.h"
 #include "impeller/entity/gradient_fill.vert.h"
@@ -70,8 +72,14 @@
 #include "impeller/renderer/pipeline.h"
 
 #ifdef IMPELLER_ENABLE_OPENGLES
+#include "impeller/entity/backdrop_surface_composite.frag.h"
+#include "impeller/entity/backdrop_surface_composite.vert.h"
+#include "impeller/entity/backdrop_surface_composite_texture.frag.h"
 #include "impeller/entity/texture_downsample_gles.frag.h"
 #include "impeller/entity/tiled_texture_fill_external.frag.h"
+#include "impeller/entity/window_surface.frag.h"
+#include "impeller/entity/window_surface.vert.h"
+#include "impeller/entity/window_surface_texture.frag.h"
 #endif  // IMPELLER_ENABLE_OPENGLES
 
 // TODO(gaaclarke): These should be split up into different files.
@@ -135,6 +143,7 @@ using FramebufferBlendSaturationPipeline = FramebufferBlendPipelineHandle;
 using FramebufferBlendScreenPipeline = FramebufferBlendPipelineHandle;
 using FramebufferBlendSoftLightPipeline = FramebufferBlendPipelineHandle;
 using GaussianBlurPipeline = RenderPipelineHandle<FilterPositionUvVertexShader, GaussianFragmentShader>;
+using GlassPipeline = RenderPipelineHandle<GlassVertexShader, GlassFragmentShader>;
 using GlyphAtlasPipeline = RenderPipelineHandle<GlyphAtlasVertexShader, GlyphAtlasFragmentShader>;
 using LinearGradientFillPipeline = GradientPipelineHandle<LinearGradientFillFragmentShader>;
 using LinearGradientSSBOFillPipeline = GradientPipelineHandle<LinearGradientSsboFillFragmentShader>;
@@ -170,6 +179,17 @@ using YUVToRGBFilterPipeline = RenderPipelineHandle<FilterPositionVertexShader, 
 
 // Web doesn't support external texture OpenGL extensions
 #if !defined(FML_OS_EMSCRIPTEN)
+using WindowSurfacePipeline = RenderPipelineHandle<WindowSurfaceVertexShader,
+                                                   WindowSurfaceFragmentShader>;
+using WindowSurfaceTexturePipeline =
+    RenderPipelineHandle<WindowSurfaceVertexShader,
+                         WindowSurfaceTextureFragmentShader>;
+using BackdropSurfaceCompositePipeline =
+    RenderPipelineHandle<BackdropSurfaceCompositeVertexShader,
+                         BackdropSurfaceCompositeFragmentShader>;
+using BackdropSurfaceCompositeTexturePipeline =
+    RenderPipelineHandle<BackdropSurfaceCompositeVertexShader,
+                         BackdropSurfaceCompositeTextureFragmentShader>;
 using TiledTextureExternalPipeline =
     RenderPipelineHandle<TextureFillVertexShader,
                          TiledTextureFillExternalFragmentShader>;

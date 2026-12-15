@@ -210,6 +210,7 @@ typedef CanvasPath Path;
   V(ImageDescriptor, instantiateCodec)           \
   V(ImageDescriptor, width)                      \
   V(ImageFilter, initBlur)                       \
+  V(ImageFilter, initGlass)                      \
   V(ImageFilter, initDilate)                     \
   V(ImageFilter, initErode)                      \
   V(ImageFilter, initColorFilter)                \
@@ -300,6 +301,8 @@ typedef CanvasPath Path;
   V(SceneBuilder, build)                         \
   V(SceneBuilder, pop)                           \
   V(SceneBuilder, pushBackdropFilter)            \
+  V(SceneBuilder, pushWindowSurface)             \
+  V(SceneBuilder, pushFrozenGlass)               \
   V(SceneBuilder, pushClipPath)                  \
   V(SceneBuilder, pushClipRect)                  \
   V(SceneBuilder, pushClipRRect)                 \
@@ -307,6 +310,7 @@ typedef CanvasPath Path;
   V(SceneBuilder, pushColorFilter)               \
   V(SceneBuilder, pushImageFilter)               \
   V(SceneBuilder, pushOffset)                    \
+  V(SceneBuilder, pushOutputRelativeTransform)   \
   V(SceneBuilder, pushOpacity)                   \
   V(SceneBuilder, pushShaderMask)                \
   V(SceneBuilder, pushTransformHandle)           \

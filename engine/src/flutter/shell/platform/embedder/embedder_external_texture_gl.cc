@@ -30,18 +30,21 @@ namespace flutter {
 
 EmbedderExternalTextureGL::EmbedderExternalTextureGL(
     int64_t texture_identifier,
-    const ExternalTextureCallback& callback)
-    : Texture(texture_identifier), external_texture_callback_(callback) {
+    const ExternalTextureCallback& callback,
+    const ExternalTextureGlStateCallback& gl_state_callback,
+    ExternalTexturePresentationCallback presentation_callback)
+    : Texture(texture_identifier),
+      external_texture_callback_(callback),
+      external_texture_gl_state_callback_(gl_state_callback),
+      presentation_callback_(std::move(presentation_callback)) {
   FML_DCHECK(external_texture_callback_);
 }
 
 EmbedderExternalTextureGL::~EmbedderExternalTextureGL() = default;
 
 // |flutter::Texture|
-void EmbedderExternalTextureGL::Paint(PaintContext& context,
-                                      const DlRect& bounds,
-                                      bool freeze,
-                                      const DlImageSampling sampling) {
+void EmbedderExternalTextureGL::PrepareImage(PaintContext& context,
+                                             const DlRect& bounds) {
   if (last_image_ == nullptr) {
     last_image_ =
         ResolveTexture(Id(),                                                 //
@@ -49,19 +52,39 @@ void EmbedderExternalTextureGL::Paint(PaintContext& context,
                        context.aiks_context,                                 //
                        SkISize::Make(bounds.GetWidth(), bounds.GetHeight())  //
         );
-  }
-
-  DlCanvas* canvas = context.canvas;
-  const DlPaint* paint = context.paint;
-
-  if (last_image_) {
-    DlRect image_bounds = DlRect::Make(last_image_->GetBounds());
-    if (bounds != image_bounds) {
-      canvas->DrawImageRect(last_image_, image_bounds, bounds, sampling, paint);
-    } else {
-      canvas->DrawImage(last_image_, bounds.GetOrigin(), sampling, paint);
+    presentation_.Reset();
+    if (last_image_ && presentation_callback_) {
+      DenialFlutterExternalTexturePresentation supplied = {};
+      supplied.struct_size = sizeof(supplied);
+      presentation_.Prepare(
+          DlRect::Make(last_image_->GetBounds()),
+          presentation_callback_(Id(), &supplied) ? &supplied : nullptr);
     }
   }
+}
+
+void EmbedderExternalTextureGL::PaintWindow(PaintContext& context,
+                                            const DlRect& texture_bounds,
+                                            const DlMatrix& texture_transform,
+                                            const DlWindowSurfaceFilter& window,
+                                            std::optional<int64_t> backdrop_id,
+                                            DlImageSampling sampling,
+                                            DlScalar surface_opacity) {
+  PrepareImage(context, texture_bounds);
+  DenialTexturePresentation::PaintWindow(
+      context, presentation_.Direct(), texture_transform, window, backdrop_id,
+      surface_opacity, [&](PaintContext& child) {
+        Paint(child, texture_bounds, false, sampling);
+      });
+}
+
+void EmbedderExternalTextureGL::Paint(PaintContext& context,
+                                      const DlRect& bounds,
+                                      bool freeze,
+                                      const DlImageSampling sampling) {
+  PrepareImage(context, bounds);
+  presentation_.Paint(context.canvas, context.paint, last_image_, bounds,
+                      sampling);
 }
 
 sk_sp<DlImage> EmbedderExternalTextureGL::ResolveTexture(
@@ -71,12 +94,16 @@ sk_sp<DlImage> EmbedderExternalTextureGL::ResolveTexture(
     const SkISize& size) {
   if (!!aiks_context) {
     return ResolveTextureImpeller(texture_id, aiks_context, size);
-  } else if (context) {
+  }
+#if !SLIMPELLER
+  if (context) {
     return ResolveTextureSkia(texture_id, context, size);
   }
+#endif  // !SLIMPELLER
   return nullptr;
 }
 
+#if !SLIMPELLER
 sk_sp<DlImage> EmbedderExternalTextureGL::ResolveTextureSkia(
     int64_t texture_id,
     GrDirectContext* context,
@@ -84,8 +111,13 @@ sk_sp<DlImage> EmbedderExternalTextureGL::ResolveTextureSkia(
   if (!context) {
     return nullptr;
   }
-  context->flushAndSubmit();
-  context->resetContext(kAll_GrBackendState);
+  const bool callback_may_modify_gl =
+      !external_texture_gl_state_callback_ ||
+      external_texture_gl_state_callback_(texture_id);
+  if (callback_may_modify_gl) {
+    context->flushAndSubmit();
+    context->resetContext(kAll_GrBackendState);
+  }
   std::unique_ptr<FlutterOpenGLTexture> texture =
       external_texture_callback_(texture_id, size.width(), size.height());
 
@@ -131,13 +163,30 @@ sk_sp<DlImage> EmbedderExternalTextureGL::ResolveTextureSkia(
   // This image should not escape local use by EmbedderExternalTextureGL
   return DlImageSkia::Make(std::move(image));
 }
+#endif  // !SLIMPELLER
 
 sk_sp<DlImage> EmbedderExternalTextureGL::ResolveTextureImpeller(
     int64_t texture_id,
     impeller::AiksContext* aiks_context,
     const SkISize& size) {
+  const std::shared_ptr<impeller::Context>& impeller_context =
+      aiks_context->GetContext();
+  impeller::ContextGLES& context =
+      impeller::ContextGLES::Cast(*impeller_context);
+  const bool callback_may_modify_gl =
+      !external_texture_gl_state_callback_ ||
+      external_texture_gl_state_callback_(texture_id);
+  if (callback_may_modify_gl && !impeller_context->FlushCommandBuffers()) {
+    FML_LOG(ERROR) << "Could not flush Impeller before resolving an external "
+                      "texture";
+    return nullptr;
+  }
+
   std::unique_ptr<FlutterOpenGLTexture> texture =
       external_texture_callback_(texture_id, size.width(), size.height());
+  if (callback_may_modify_gl) {
+    impeller_context->ResetThreadLocalState();
+  }
 
   if (!texture) {
     return nullptr;
@@ -158,9 +207,12 @@ sk_sp<DlImage> EmbedderExternalTextureGL::ResolveTextureImpeller(
   impeller::TextureDescriptor desc;
   desc.size = impeller::ISize(texture->width, texture->height);
   desc.format = impeller::PixelFormat::kR8G8B8A8UNormInt;
+  // An EGL image the driver can sample only as an external texture, such as
+  // a linear dma-buf on NVIDIA, is bound to GL_TEXTURE_EXTERNAL_OES.
+  if (texture->target == GL_TEXTURE_EXTERNAL_OES) {
+    desc.type = impeller::TextureType::kTextureExternalOES;
+  }
 
-  impeller::ContextGLES& context =
-      impeller::ContextGLES::Cast(*aiks_context->GetContext());
   impeller::HandleGLES handle = context.GetReactor()->CreateHandle(
       impeller::HandleType::kTexture, texture->name);
   std::shared_ptr<impeller::TextureGLES> image =
@@ -190,7 +242,8 @@ sk_sp<DlImage> EmbedderExternalTextureGL::ResolveTextureImpeller(
 
   scoped_cleanup.Release();
 
-  return impeller::DlImageImpeller::Make(image);
+  return impeller::DlImageImpeller::Make(image, DlImage::OwningContext::kIO,
+                                         /*is_external_texture=*/true);
 }
 
 // |flutter::Texture|

@@ -9,6 +9,7 @@
 #include <mutex>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #include "flutter/assets/directory_asset_bundle.h"
 #include "flutter/common/graphics/texture.h"
@@ -218,6 +219,43 @@ class Shell final : public PlatformView::Delegate,
   ///
   void RunEngine(RunConfiguration run_configuration,
                  const std::function<void(Engine::RunStatus)>& result_callback);
+
+  //----------------------------------------------------------------------------
+  /// @brief      Asks the animator for a texture-only frame without publishing
+  ///             any dirty texture identifiers.
+  ///
+  ///             Calls made before an already-pending frame are coalesced.
+  ///
+  void RequestFrameForExternalTextures();
+
+  /// @brief      Records one compositor-owned texture transaction and asks the
+  ///             animator to raster it without forcing a Dart layer-tree
+  ///             rebuild.
+  ///
+  ///             The texture identifiers are copied into one raster-runner
+  ///             task before the UI-runner request is posted. Callers which
+  ///             requested the frame early may publish them at display
+  ///             authorization; Animator coalescing retains that AwaitVSync.
+  ///
+  void ScheduleFrameForExternalTextures(
+      std::vector<int64_t> texture_identifiers);
+
+  /// @brief      Denial: what changes in each texture's next frame mark, as
+  ///             unit rects of the rect it is painted into. Ordered on the
+  ///             raster runner before every later frame request.
+  void SetTextureFrameDamage(
+      std::vector<std::pair<int64_t, std::vector<DlRect>>> damage);
+
+  /// @brief      Authorizes one raster transaction for selected physical
+  ///             outputs. A rebuilt scene comes from the next Dart frame;
+  ///             otherwise the rasterizer consumes its latest retained scene.
+  void RenderOutputs(std::vector<int64_t> render_view_ids,
+                     std::vector<int64_t> texture_identifiers,
+                     bool rebuild_scene,
+                     uint64_t frame_start_time_nanos,
+                     uint64_t frame_target_time_nanos,
+                     fml::closure on_begin = {},
+                     fml::closure on_complete = {});
 
   //------------------------------------------------------------------------------
   /// @return     The settings used to launch this shell.
@@ -483,6 +521,9 @@ class Shell final : public PlatformView::Delegate,
   DartVMRef vm_;
   mutable std::mutex time_recorder_mutex_;
   std::optional<fml::TimePoint> latest_frame_target_time_;
+  // Denial: the latest scene rebuild, which retained output requests join
+  // until it reaches the rasterizer. Platform thread.
+  std::weak_ptr<DenialRenderJoin> denial_open_join_;
   std::unique_ptr<PlatformView> platform_view_;  // on platform task runner
   std::unique_ptr<Engine> engine_;               // on UI task runner
   std::unique_ptr<Rasterizer> rasterizer_;       // on raster task runner

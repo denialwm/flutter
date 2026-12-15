@@ -22,6 +22,17 @@
 
 namespace impeller {
 
+namespace {
+
+Point RemapTextureCoordinate(Point coordinate, Scalar y_coord_scale) {
+  if (y_coord_scale < 0.0f) {
+    coordinate.y = 1.0f - coordinate.y;
+  }
+  return coordinate;
+}
+
+}  // namespace
+
 TextureContents::TextureContents() = default;
 
 TextureContents::~TextureContents() = default;
@@ -36,8 +47,20 @@ void TextureContents::SetLabel(std::string_view label) {
   label_ = label;
 }
 
+void TextureContents::SetIsExternalTexture(bool is_external_texture) {
+  is_external_texture_ = is_external_texture;
+}
+
+bool TextureContents::IsExternalTexture() const {
+  return is_external_texture_;
+}
+
 void TextureContents::SetDestinationRect(Rect rect) {
   destination_rect_ = rect;
+}
+
+const Rect& TextureContents::GetDestinationRect() const {
+  return destination_rect_;
 }
 
 void TextureContents::SetTexture(std::shared_ptr<Texture> texture) {
@@ -79,7 +102,29 @@ std::optional<Snapshot> TextureContents::RenderToSnapshot(
   // rects.
   auto bounds = destination_rect_;
   auto opacity = GetOpacity();
-  if (source_rect_ == Rect::MakeSize(texture_->GetSize()) &&
+  // A snapshot's readers sample a 2D texture: an external one is drawn first.
+  const bool passthrough =
+      texture_->GetTextureDescriptor().type != TextureType::kTextureExternalOES;
+  if (passthrough && source_rect_is_sample_bounds_ &&
+      strict_source_rect_enabled_ && !source_rect_.IsEmpty() &&
+      (opacity >= 1 - kEhCloseEnough || defer_applying_opacity_)) {
+    // Every consumer of a sample-bounded snapshot clamps its reads to the
+    // bounds, exactly as this strict source rect does.
+    auto scale = Vector2(bounds.GetSize() / source_rect_.GetSize());
+    return Snapshot{
+        .texture = texture_,
+        .transform = entity.GetTransform() *
+                     Matrix::MakeTranslation(bounds.GetOrigin()) *
+                     Matrix::MakeScale(scale) *
+                     Matrix::MakeTranslation(-source_rect_.GetOrigin()),
+        .sampler_descriptor =
+            options.sampler_descriptor.value_or(sampler_descriptor_),
+        .opacity = opacity,
+        .needs_rasterization_for_runtime_effects =
+            snapshots_need_rasterization_for_runtime_effects_,
+        .sample_bounds = source_rect_};
+  }
+  if (passthrough && source_rect_ == Rect::MakeSize(texture_->GetSize()) &&
       (opacity >= 1 - kEhCloseEnough || defer_applying_opacity_)) {
     auto scale = Vector2(bounds.GetSize() / Size(texture_->GetSize()));
     return Snapshot{.texture = texture_,
@@ -123,17 +168,22 @@ bool TextureContents::Render(const ContentContext& renderer,
 
   auto texture_coords =
       Rect::MakeSize(texture_->GetSize()).Project(source_rect_);
+  const Scalar y_coord_scale = texture_->GetYCoordScale();
   auto& data_host_buffer = renderer.GetTransientsDataBuffer();
 
   std::array<VS::PerVertexData, 4> vertices = {
-      VS::PerVertexData{destination_rect_.GetLeftTop(),
-                        texture_coords.GetLeftTop()},
-      VS::PerVertexData{destination_rect_.GetRightTop(),
-                        texture_coords.GetRightTop()},
+      VS::PerVertexData{
+          destination_rect_.GetLeftTop(),
+          RemapTextureCoordinate(texture_coords.GetLeftTop(), y_coord_scale)},
+      VS::PerVertexData{
+          destination_rect_.GetRightTop(),
+          RemapTextureCoordinate(texture_coords.GetRightTop(), y_coord_scale)},
       VS::PerVertexData{destination_rect_.GetLeftBottom(),
-                        texture_coords.GetLeftBottom()},
+                        RemapTextureCoordinate(texture_coords.GetLeftBottom(),
+                                               y_coord_scale)},
       VS::PerVertexData{destination_rect_.GetRightBottom(),
-                        texture_coords.GetRightBottom()},
+                        RemapTextureCoordinate(texture_coords.GetRightBottom(),
+                                               y_coord_scale)},
   };
   auto vertex_buffer = CreateVertexBuffer(vertices, data_host_buffer);
 
@@ -147,6 +197,19 @@ bool TextureContents::Render(const ContentContext& renderer,
     pass.SetCommandLabel("Texture Fill: " + label_);
   }
 #endif  // IMPELLER_DEBUG
+
+  if (label_ == "Denial backdrop cached composite") {
+    pass.SetCommandAuditCategory(
+        CommandAuditCategory::kBackdropCachedComposite);
+  } else if (label_ == "Denial backdrop layer restore") {
+    pass.SetCommandAuditCategory(CommandAuditCategory::kBackdropRestore);
+  } else if (label_ == "MSAA backdrop") {
+    pass.SetCommandAuditCategory(CommandAuditCategory::kMsaaBackdropRestore);
+  } else if (is_external_texture_) {
+    pass.SetCommandAuditCategory(CommandAuditCategory::kExternalTexture);
+  } else {
+    pass.SetCommandAuditCategory(CommandAuditCategory::kSceneTexture);
+  }
 
   auto pipeline_options = OptionsFromPassAndEntity(pass, entity);
   if (!stencil_enabled_) {
@@ -184,7 +247,14 @@ bool TextureContents::Render(const ContentContext& renderer,
         Rect::MakeSize(texture_->GetSize()).Project(source_rect_.Expand(-0.5));
 
     FSStrict::FragInfo frag_info;
-    frag_info.source_rect = Vector4(strict_texture_coords.GetLTRB());
+    if (y_coord_scale < 0.0f) {
+      frag_info.source_rect = Vector4(strict_texture_coords.GetLeft(),
+                                      1.0f - strict_texture_coords.GetBottom(),
+                                      strict_texture_coords.GetRight(),
+                                      1.0f - strict_texture_coords.GetTop());
+    } else {
+      frag_info.source_rect = Vector4(strict_texture_coords.GetLTRB());
+    }
     frag_info.alpha = GetOpacity();
     FSStrict::BindFragInfo(pass, data_host_buffer.EmplaceUniform((frag_info)));
     FSStrict::BindTextureSampler(
@@ -241,6 +311,10 @@ void TextureContents::SetStrictSourceRect(bool strict) {
 
 bool TextureContents::GetStrictSourceRect() const {
   return strict_source_rect_enabled_;
+}
+
+void TextureContents::SetSourceRectIsSampleBounds(bool is_sample_bounds) {
+  source_rect_is_sample_bounds_ = is_sample_bounds;
 }
 
 void TextureContents::SetSamplerDescriptor(const SamplerDescriptor& desc) {

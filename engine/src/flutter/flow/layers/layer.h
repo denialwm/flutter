@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <unordered_set>
 #include <vector>
 
@@ -73,6 +74,17 @@ struct PrerollContext {
   int renderable_state_flags = 0;
 
   std::vector<RasterCacheItem*>* raster_cached_entries;
+
+  // Denial renders the implicit Flutter view directly into one retained
+  // target per physical output. Layers with output-relative geometry resolve
+  // against this logical size while traversing that output's source crop.
+  std::optional<DlSize> denial_render_output_logical_size;
+
+  // Ancestors that wrap their children in a saveLayer only while painting
+  // (a shader mask, a clip with antiAliasWithSaveLayer), which the state
+  // stack does not show during Preroll. Denial never splits a slice inside
+  // one: the slice would leave the saveLayer and lose what it applies.
+  int denial_paint_save_layers = 0;
 };
 
 struct PaintContext {
@@ -106,6 +118,9 @@ struct PaintContext {
 
   bool impeller_enabled = false;
   impeller::AiksContext* aiks_context;
+
+  // See PrerollContext::denial_render_output_logical_size.
+  std::optional<DlSize> denial_render_output_logical_size;
 };
 
 // Represents a single composited layer. Created on the UI thread but then

@@ -9,6 +9,9 @@ namespace impeller {
 struct Flags {
   /// Use SDFs for rendering.
   bool use_sdfs = false;
+  /// Denial: offscreen targets default to half float so content brighter
+  /// than SDR white survives layers and filters.
+  bool float_color = false;
 
   /// Whether the origin of the default framebuffer (framebuffer 0) is the
   /// top-left of the window rather than OpenGL's usual bottom-left.

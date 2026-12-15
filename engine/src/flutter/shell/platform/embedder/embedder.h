@@ -1070,6 +1070,22 @@ typedef struct {
   /// perform a host sync, and so the engine can sample the VkImage without any
   /// additional synchronization.
   FlutterVulkanTextureFrameCallback external_texture_frame_callback;
+
+  /// Denial. With a FlutterCompositor and `denial_present_callback`, the root
+  /// surface never draws: it carries each raster pass to the embedder as the
+  /// OpenGL renderer's root surface does with FBO 0. Raster thread, before
+  /// the pass acquires any backing store, where the OpenGL renderer makes its
+  /// context current. False skips the pass. Optional.
+  BoolCallback denial_begin_frame_callback;
+  /// Denial. Raster thread, after the pass presented its output views: the
+  /// pass's frame and buffer damage, as OpenGL's `present_with_info` with
+  /// `fbo_id` 0. Optional; see `denial_begin_frame_callback`.
+  BoolPresentInfoCallback denial_present_callback;
+  /// Denial. Raster thread: the existing damage of the Vulkan backing store
+  /// whose `user_data` is the given identity, as OpenGL's
+  /// `populate_existing_damage`. Optional; without it every output frame
+  /// repaints in full.
+  FlutterFrameBufferWithDamageCallback denial_populate_existing_damage;
 } FlutterVulkanRendererConfig;
 
 typedef struct {
@@ -2294,6 +2310,450 @@ typedef bool (*FlutterBackingStoreCollectCallback)(
 typedef bool (*FlutterLayersPresentCallback)(const FlutterLayer** layers,
                                              size_t layers_count,
                                              void* user_data);
+
+//------------------------------------------------------------------------------
+// Denial scene composer.
+//
+// Installed by DenialFlutterEngineSetSceneComposer, output views (negative
+// view IDs) are composed by the embedder instead of the engine. The engine
+// still renders the shell's slices, into storage the embedder allocates and
+// binds on the raster context, and hands each frame's ordered entry list to
+// `stage`. The root SurfaceFrame is still presented exactly once through
+// `present_view_callback`; the embedder composes the staged scene into that
+// backing store. Content the list cannot describe (clip paths, backdrop
+// filters, materials) makes `stage` unavailable for the frame: the engine then
+// composes it as without a scene composer.
+
+/// One immutable version of a slice's storage. A rewrite always receives a
+/// fresh key from `acquire_writer`; a published key is never written again.
+typedef struct {
+  uint64_t allocation;
+  uint64_t generation;
+} DenialFlutterSliceKey;
+
+/// Writable slice storage, bound by the embedder on the raster context.
+typedef struct {
+  size_t struct_size;
+  DenialFlutterSliceKey key;
+  /// A GL_TEXTURE_2D name, color-renderable and sampleable, borrowed: the
+  /// engine never deletes it and reports the end of its use through
+  /// `drop_engine_ref`.
+  uint32_t gl_name;
+  uint32_t width;
+  uint32_t height;
+} DenialFlutterSliceWriter;
+
+/// Writable slice storage on the Vulkan renderer's device: a private,
+/// optimally tiled, single-mip 2D color image with color attachment, input
+/// attachment, sampled, transfer source and transfer destination usage.
+/// Borrowed like DenialFlutterSliceWriter: the engine never destroys the
+/// image or view and reports the end of its use, after its last submission
+/// completed, through `drop_engine_ref`. Every version is cleared whole by
+/// the engine, so the embedder may hand it out in any layout whose previous
+/// readers and writers completed; `layout` names that layout. The engine
+/// leaves a written version in VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+/// submitted on the shared queue before `stage` runs.
+typedef struct {
+  /// The size of this struct. Must be sizeof(DenialFlutterSliceWriterVK).
+  size_t struct_size;
+  DenialFlutterSliceKey key;
+  /// VkImage.
+  uint64_t image;
+  /// VkImageView of the whole image.
+  uint64_t image_view;
+  /// VkFormat; VK_FORMAT_R8G8B8A8_UNORM.
+  uint32_t format;
+  /// VkImageLayout the image is in now.
+  uint32_t layout;
+  uint32_t width;
+  uint32_t height;
+} DenialFlutterSliceWriterVK;
+
+// Virtual external-texture canvas. Rectangles are x, y, width, height in
+// pixel coordinates: source addresses the original imported buffer;
+// destination and background address the virtual canvas. No texture storage
+// is allocated. The canvas is clipped to the ordinary TextureLayer bounds.
+// The background extends the texel at offset (5, 5) inside the visible source,
+// clamped for small sources, using its RGBA and the content's inherited paint.
+// This samples the same imported image as the content without CPU readback.
+typedef struct {
+  size_t struct_size;
+  double width;
+  double height;
+  double source[4];
+  double destination[4];
+  double background[4];
+  // Fallback only when the source has no intersection with the imported image.
+  uint32_t background_argb;
+} DenialFlutterExternalTexturePresentation;
+
+/// A client texture's image on the Vulkan renderer's device, lent to the
+/// engine while it composes an output frame the scene composer declined.
+typedef struct {
+  /// The size of this struct. Must be sizeof(DenialFlutterTextureImageVK).
+  size_t struct_size;
+  /// VkImage.
+  uint64_t image;
+  /// VkImageView of the whole image, swizzled as the client's format reads.
+  uint64_t image_view;
+  /// VkFormat of the view: VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM
+  /// or VK_FORMAT_R16G16B16A16_SFLOAT.
+  uint32_t format;
+  uint32_t width;
+  uint32_t height;
+  /// Whether `presentation` holds the texture's presentation.
+  bool has_presentation;
+  DenialFlutterExternalTexturePresentation presentation;
+} DenialFlutterTextureImageVK;
+
+/// Copies `source` (storage pixels, top-left origin as rendered) to
+/// `destination` (target pixels). Both have the same size, unless the slice
+/// entry samples linearly: a placed slice scales `source` onto
+/// `destination`, whose edges need not be whole pixels.
+typedef struct {
+  FlutterRect source;
+  FlutterRect destination;
+} DenialFlutterSliceBlit;
+
+typedef enum {
+  kDenialFlutterSceneEntrySlice = 1,
+  /// An external texture without window treatment.
+  kDenialFlutterSceneEntryTexture = 2,
+  /// A client window without backdrop: rounded coverage, frame, texture.
+  kDenialFlutterSceneEntryWindow = 3,
+  /// Opens a backdrop material (`material`, under `mutations`): the filtered
+  /// scene below it, then the entries up to the matching end, composited as
+  /// one layer.
+  kDenialFlutterSceneEntryMaterialBegin = 4,
+  /// Closes the innermost open material.
+  kDenialFlutterSceneEntryMaterialEnd = 5,
+  /// A client window over a backdrop material (`material`): as
+  /// kDenialFlutterSceneEntryWindow, and where the client's alpha exceeds the
+  /// material's `alpha_threshold`, the material shows through it.
+  kDenialFlutterSceneEntryWindowMaterial = 6,
+  /// A direct-drawn UI slice (`direct`): analytical shapes, filled paths,
+  /// images, and glyphs rendered straight into the scanout target by Stagecraft
+  /// without allocating or rasterizing an offscreen slice texture.
+  kDenialFlutterSceneEntryDirect = 7,
+} DenialFlutterSceneEntryKind;
+
+typedef enum {
+  /// Gaussian blur of the backdrop, clamped at its edges.
+  kDenialFlutterMaterialBlur = 1,
+  /// Denial glass: frost (the blur) refracted and lit through `shape`.
+  kDenialFlutterMaterialGlass = 2,
+} DenialFlutterMaterialFilter;
+
+/// A backdrop material. Geometry is in the material's local coordinates
+/// (its entry's mutations map them to scene coordinates).
+typedef struct {
+  size_t struct_size;
+  DenialFlutterMaterialFilter filter;
+  /// DlBlendMode of the layer.
+  uint32_t blend_mode;
+  /// The layer's bounds.
+  FlutterRect bounds;
+  /// Clips the material's content (its children), not the backdrop.
+  bool has_content_clip;
+  FlutterRect content_clip;
+  /// Changes whenever the scene below the material changes.
+  bool has_backdrop_token;
+  int64_t backdrop_token;
+  double sigma_x;
+  double sigma_y;
+  /// Glass only.
+  FlutterRoundedRect shape;
+  double thickness;
+  double refraction;
+  double dispersion;
+  double saturation;
+  /// Non-premultiplied 0xAARRGGBB.
+  uint32_t tint;
+  double tint_strength;
+  double brightness;
+  double light_angle;
+  double light_intensity;
+  double edge_strength;
+  double bevel_width_scale;
+  double refraction_depth_scale;
+  double rim_width;
+  double rim_falloff;
+  double opposite_light_strength;
+  /// Window materials only: the client alpha the material needs, 0..1.
+  double alpha_threshold;
+  /// Glass over a frost made once for a whole scene: the frost is
+  /// `frozen_frost`, a slice version whose top-left `frozen_frost_width` by
+  /// `frozen_frost_height` pixels cover `frozen_frost_rect` (local), not a
+  /// blur of the scene below. The material has no content.
+  /// `frozen_overlay` (premultiplied RGBA) is drawn over the material within
+  /// its shape; `frozen_opacity` fades the material. Present when
+  /// `struct_size` covers it.
+  bool has_frozen_frost;
+  DenialFlutterSliceKey frozen_frost;
+  bool frozen_frost_bottom_up;
+  uint32_t frozen_frost_storage_width;
+  uint32_t frozen_frost_storage_height;
+  uint32_t frozen_frost_width;
+  uint32_t frozen_frost_height;
+  FlutterRect frozen_frost_rect;
+  double frozen_overlay[4];
+  double frozen_opacity;
+  /// BackdropGroup identifier when the material belongs to a shared backdrop
+  /// group (`BackdropFilter.grouped`). Present when `struct_size` covers it.
+  bool has_backdrop_group;
+  int64_t backdrop_group;
+} DenialFlutterMaterial;
+
+/// A path clip's fill rule.
+typedef enum {
+  kDenialFlutterClipPathFillNonZero = 0,
+  kDenialFlutterClipPathFillEvenOdd = 1,
+} DenialFlutterClipPathFill;
+
+/// A path or round-superellipse clip, flattened as Impeller fills it: each
+/// contour a polygon, implicitly closed, in the clip's space (the space the
+/// mutations before it leave). No contours: the clip holds nothing.
+typedef struct {
+  DenialFlutterClipPathFill fill;
+  size_t point_count;
+  const FlutterPoint* points;
+  /// One past each contour's last point in `points`, ascending.
+  size_t contour_count;
+  const uint32_t* contour_ends;
+} DenialFlutterClipPath;
+
+/// In a scene entry's `mutations`: a path clip. Its `clip_rect` holds the
+/// path's bounds in the clip's space; the entry's next `clip_paths` element
+/// holds its contours.
+#define kDenialFlutterPlatformViewMutationTypeClipPath \
+  ((FlutterPlatformViewMutationType)0x44500001)
+
+typedef enum {
+  kDenialFlutterSceneSamplingNearest = 0,
+  kDenialFlutterSceneSamplingLinear = 1,
+  kDenialFlutterSceneSamplingMipmapLinear = 2,
+  kDenialFlutterSceneSamplingCubic = 3,
+} DenialFlutterSceneSampling;
+
+typedef void* (*DenialFlutterDirectImageRetain)(void* user_data);
+typedef void (*DenialFlutterDirectImageRelease)(void* token);
+
+typedef struct {
+  uint32_t kind;  // 0=rect, 1=rrect, 2=oval, 3=path
+  uint32_t even_odd;
+  uint32_t edge_first;
+  uint32_t edge_count;
+  float rect[4];
+  float radii[8];
+} DenialFlutterDirectClip;
+
+typedef struct {
+  float rgba[4];
+  float stop;
+} DenialFlutterDirectGradStop;
+
+typedef struct {
+  uint32_t kind;  // 0=rect, 1=rrect, 2=circle, 3=oval, 4=rrect_blur, 5=path
+  uint32_t aa;
+  uint32_t even_odd;
+  uint32_t tile_mode;
+  uint32_t clip_first;
+  uint32_t clip_count;
+  uint32_t grad_first;
+  uint32_t grad_count;
+  uint32_t edge_first;
+  uint32_t edge_count;
+  float rect[4];
+  float radii[8];
+  float rgba[4];
+  float stroke_width;
+  float blur_sigma;
+  float opacity;
+  float grad_pts[4];
+} DenialFlutterDirectShape;
+
+typedef struct {
+  uint32_t mode;  // 0=image, 1=glyph_mask, 2=glyph_color, 3=glyph_blur
+  uint32_t image_idx;
+  uint32_t nearest;
+  uint32_t strict;
+  uint32_t clip_first;
+  uint32_t clip_count;
+  uint32_t use_alpha_channel;
+  uint32_t gamma_correct;
+  float dst[4];
+  float src[4];
+  float rgba[4];
+  float blur_sigma;
+} DenialFlutterDirectTexQuad;
+
+typedef struct {
+  uint64_t image;       // VkImage
+  uint64_t image_view;  // VkImageView
+  uint32_t format;      // VkFormat
+  uint32_t layout;      // VkImageLayout
+  uint32_t width;
+  uint32_t height;
+  uint64_t content_id;  // Stable key for frost backdrop fingerprinting
+  DenialFlutterDirectImageRetain retain;
+  DenialFlutterDirectImageRelease release;
+  void* user_data;
+} DenialFlutterDirectImage;
+
+typedef struct {
+  uint32_t is_tex;  // 0=shapes, 1=tex_quads
+  uint32_t image_idx;
+  uint32_t nearest;
+  uint32_t first;
+  uint32_t count;
+} DenialFlutterDirectStep;
+
+typedef struct {
+  size_t struct_size;
+  size_t shape_count;
+  const DenialFlutterDirectShape* shapes;
+  size_t grad_stop_count;
+  const DenialFlutterDirectGradStop* grad_stops;
+  size_t clip_count;
+  const DenialFlutterDirectClip* clips;
+  size_t edge_count;
+  const float (*edges)[4];
+  size_t tex_quad_count;
+  const DenialFlutterDirectTexQuad* tex_quads;
+  size_t image_count;
+  const DenialFlutterDirectImage* images;
+  size_t step_count;
+  const DenialFlutterDirectStep* steps;
+} DenialFlutterDirectSlice;
+
+typedef struct {
+  size_t struct_size;
+  DenialFlutterSceneEntryKind kind;
+  /// Slice: storage version and blits. Slices hold target pixels and take no
+  /// mutations. `slice_bottom_up` storage holds rendered row y at storage row
+  /// `storage_height - 1 - y`. A slice samples `sampling`: nearest for
+  /// same-size blits, linear for a placed slice's scaled one. A placed
+  /// slice draws at `surface_opacity`; the others draw opaque and leave it
+  /// zero.
+  DenialFlutterSliceKey slice;
+  bool slice_bottom_up;
+  uint32_t slice_storage_width;
+  uint32_t slice_storage_height;
+  size_t blit_count;
+  const DenialFlutterSliceBlit* blits;
+  /// Texture, window and material begin, in scene coordinates under
+  /// `mutations`, which the scene's `output_from_scene` maps to target
+  /// pixels.
+  int64_t texture_id;
+  FlutterRect texture_bounds;
+  FlutterTransformation texture_transform;
+  DenialFlutterSceneSampling sampling;
+  double surface_opacity;
+  bool freeze;
+  /// Window style.
+  FlutterRect window_bounds;
+  FlutterRect content_bounds;
+  bool has_material_bounds;
+  FlutterRect material_bounds;
+  double radius;
+  /// Non-premultiplied 0xAARRGGBB.
+  uint32_t frame_color;
+  bool direct_texture;
+  /// Outermost first: the four FlutterPlatformViewMutation kinds and
+  /// kDenialFlutterPlatformViewMutationTypeClipPath.
+  size_t mutation_count;
+  const FlutterPlatformViewMutation* mutations;
+  /// Material begin only.
+  const DenialFlutterMaterial* material;
+  /// One per path clip in `mutations`, in their order.
+  size_t clip_path_count;
+  const DenialFlutterClipPath* clip_paths;
+  /// Direct-drawn slice payload (`kDenialFlutterSceneEntryDirect`). Present
+  /// when `struct_size` covers it.
+  const DenialFlutterDirectSlice* direct;
+} DenialFlutterSceneEntry;
+
+typedef struct {
+  size_t struct_size;
+  FlutterViewId view_id;
+  uint64_t ticket;
+  /// Changes whenever the entry list differs from the previous staged scene.
+  uint64_t scene_revision;
+  uint32_t width;
+  uint32_t height;
+  FlutterTransformation output_from_scene;
+  /// Paint order, back to front.
+  size_t entry_count;
+  const DenialFlutterSceneEntry* entries;
+  /// Slice keys written by this frame. The engine has issued their rendering
+  /// on the raster context when `stage` runs; the embedder fences them when
+  /// the frame is presented.
+  size_t rewritten_count;
+  const DenialFlutterSliceKey* rewritten;
+} DenialFlutterScene;
+
+typedef struct {
+  /// The size of this struct. Must be sizeof(DenialFlutterSceneComposer).
+  size_t struct_size;
+  void* user_data;
+  /// Raster thread, before an output view's frame. Returns a ticket for the
+  /// frame, or zero to compose it in the engine.
+  uint64_t (*begin)(void* user_data, FlutterViewId view_id);
+  /// Raster thread, raster context current. RGBA8 storage of at least the
+  /// given extent for a slice of the frame `ticket`.
+  bool (*acquire_writer)(void* user_data,
+                         uint64_t ticket,
+                         uint32_t width,
+                         uint32_t height,
+                         DenialFlutterSliceWriter* writer);
+  /// Raster thread. Arrays are valid only during the call. Returns false to
+  /// have the engine compose this frame itself.
+  bool (*stage)(void* user_data, const DenialFlutterScene* scene);
+  /// Any thread, possibly with a GL reactor lock held: the engine no longer
+  /// references this storage version. Only record the key; never call back
+  /// into the engine or GL. It says nothing about GPU completion.
+  void (*drop_engine_ref)(void* user_data, DenialFlutterSliceKey key);
+  /// Raster thread, no context requirement. A begun frame that will not be
+  /// staged. Bookkeeping only.
+  void (*cancel)(void* user_data, uint64_t ticket);
+  /// Raster thread, raster context current, immediately before the engine
+  /// composes an output frame itself from slice storage acquire_writer
+  /// returned. GPU work of the embedder that still uses that storage must be
+  /// waited for on this context. False skips the frame.
+  bool (*prepare_gles_read)(void* user_data, FlutterViewId view_id);
+  /// Raster thread, between `begin` and the `stage` or `cancel` of `ticket`,
+  /// while the engine plans the frame's damage: whether the composer holds a
+  /// backdrop it made from `token` for this view. True drops the engine's
+  /// damage expansion for that backdrop's readback, as a pinned Impeller
+  /// snapshot does; a backdrop the composer makes again anyway it redraws
+  /// whole and reports as damage itself.
+  bool (*pin_backdrop)(void* user_data, uint64_t ticket, int64_t token);
+  /// Raster thread, with the Vulkan renderer: as `acquire_writer`, storage on
+  /// the renderer's device. The engine sets `writer->struct_size`; the
+  /// embedder writes no more than that. Required with the Vulkan renderer.
+  bool (*acquire_writer_vk)(void* user_data,
+                            uint64_t ticket,
+                            uint32_t width,
+                            uint32_t height,
+                            DenialFlutterSliceWriterVK* writer);
+  /// Raster thread, Vulkan renderer, while the engine composes an output
+  /// frame of `ticket` itself because the composer could not stage it: the
+  /// image showing client texture `texture_id` as the composer would draw
+  /// it, sampled in VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL once
+  /// `lend_textures_vk` returned. False: the texture draws nothing this frame.
+  /// The image stays valid until `return_textures_vk` of `ticket`.
+  bool (*resolve_texture_vk)(void* user_data,
+                             uint64_t ticket,
+                             int64_t texture_id,
+                             DenialFlutterTextureImageVK* image);
+  /// Raster thread, before the engine submits that composition: makes every
+  /// image resolved for `ticket` readable by later submissions on the shared
+  /// queue. False skips the frame.
+  bool (*lend_textures_vk)(void* user_data, uint64_t ticket);
+  /// Raster thread, after the engine submitted that composition or gave it
+  /// up: the composer takes the images back.
+  void (*return_textures_vk)(void* user_data, uint64_t ticket);
+} DenialFlutterSceneComposer;
 
 /// The callback invoked when the embedder should present to a view.
 ///
@@ -3657,6 +4117,224 @@ FlutterEngineResult FlutterEngineNotifyDisplayUpdate(
 FLUTTER_EXPORT
 FlutterEngineResult FlutterEngineScheduleFrame(FLUTTER_API_SYMBOL(FlutterEngine)
                                                    engine);
+
+//------------------------------------------------------------------------------
+/// @brief      Requests a texture-only frame without publishing any dirty
+///             texture identifiers.
+///
+///             This Denial extension lets the compositor prepare AwaitVSync
+///             while the preceding raster transaction is still finishing.
+///             Texture identifiers are published only after that transaction
+///             ends and the next client-buffer generation becomes current.
+///
+/// @param[in]  engine     A running engine instance.
+///
+/// @return the result of the call made to the engine.
+///
+FLUTTER_EXPORT
+FlutterEngineResult DenialFlutterEngineRequestFrameForExternalTextures(
+    FLUTTER_API_SYMBOL(FlutterEngine) engine);
+
+//------------------------------------------------------------------------------
+/// @brief      Records a set of updated external textures and schedules one
+///             frame which reuses the previous layer tree unless the Flutter
+///             framework has independently requested a rebuild.
+///
+///             This Denial extension copies `texture_identifiers`
+///             synchronously. It exists so the compositor can collect all
+///             texture updates and authorize one frame from its KMS clock.
+///
+/// @param[in]  engine               A running engine instance.
+/// @param[in]  texture_identifiers  Non-null array of non-zero texture IDs.
+/// @param[in]  texture_count        Number of IDs; must be greater than zero.
+///
+/// @return the result of the call made to the engine.
+///
+FLUTTER_EXPORT
+FlutterEngineResult DenialFlutterEngineScheduleFrameForExternalTextures(
+    FLUTTER_API_SYMBOL(FlutterEngine) engine,
+    const int64_t* texture_identifiers,
+    size_t texture_count);
+
+/// What changed in one external texture's next frame: `rect_count` rects of
+/// four doubles (x, y, width, height) in unit coordinates of the rect the
+/// texture is painted into, where (0, 0) is its top left and (1, 1) its bottom
+/// right. Zero rects: nothing changed.
+typedef struct {
+  /// The size of this struct. Must be sizeof(DenialFlutterTextureDamage).
+  size_t struct_size;
+  int64_t texture_id;
+  size_t rect_count;
+  const double* rects;
+} DenialFlutterTextureDamage;
+
+//------------------------------------------------------------------------------
+/// @brief      Sets what changed in each texture's next frame, for the frame
+///             transaction that follows. A texture marked without it is
+///             damaged whole. Arrays are copied synchronously; call it on the
+///             platform thread before the render or schedule call.
+///
+FLUTTER_EXPORT
+FlutterEngineResult DenialFlutterEngineSetTextureDamage(
+    FLUTTER_API_SYMBOL(FlutterEngine) engine,
+    const DenialFlutterTextureDamage* damage,
+    size_t count);
+
+//------------------------------------------------------------------------------
+/// @brief      Authorizes one raster transaction for selected Denial physical
+///             outputs. Arrays are copied synchronously. A texture array may
+///             be null only when `texture_count` is zero.
+///
+FLUTTER_EXPORT
+FlutterEngineResult DenialFlutterEngineRenderOutputs(
+    FLUTTER_API_SYMBOL(FlutterEngine) engine,
+    const int64_t* render_view_ids,
+    size_t render_view_count,
+    const int64_t* texture_identifiers,
+    size_t texture_count,
+    bool rebuild_scene,
+    uint64_t frame_start_time_nanos,
+    uint64_t frame_target_time_nanos);
+
+//------------------------------------------------------------------------------
+/// Reports actual raster work with completed=false, then acknowledges the
+/// request exactly once with completed=true. No-scene requests only complete.
+/// May run on any engine thread, including during shutdown. Never called when
+/// submission returns an error.
+typedef void (*DenialFlutterRenderCompletionCallback)(uint64_t transaction_id,
+                                                      bool completed,
+                                                      void* user_data);
+
+FLUTTER_EXPORT
+FlutterEngineResult DenialFlutterEngineRenderOutputsWithCompletion(
+    FLUTTER_API_SYMBOL(FlutterEngine) engine,
+    const int64_t* render_view_ids,
+    size_t render_view_count,
+    const int64_t* texture_identifiers,
+    size_t texture_count,
+    bool rebuild_scene,
+    uint64_t frame_start_time_nanos,
+    uint64_t frame_target_time_nanos,
+    uint64_t transaction_id,
+    DenialFlutterRenderCompletionCallback on_complete,
+    void* user_data);
+
+//------------------------------------------------------------------------------
+/// @brief      Hands Denial output views to the embedder's scene composer.
+///
+///             The callbacks are copied and installed on the raster thread
+///             ahead of any raster task posted after this call, so install
+///             before authorizing the first output frame. Installs once per
+///             engine: a second call fails. `user_data`, and storage handed
+///             out through it, stay valid until FlutterEngineShutdown
+///             returns.
+///
+FLUTTER_EXPORT
+FlutterEngineResult DenialFlutterEngineSetSceneComposer(
+    FLUTTER_API_SYMBOL(FlutterEngine) engine,
+    const DenialFlutterSceneComposer* composer);
+
+/// One physical raster target projected from the implicit Flutter view.
+/// Source coordinates are in the implicit view's physical-pixel coordinate
+/// space. Target dimensions are the scanout buffer's native physical extent.
+/// `source_to_target_transform` is an arbitrary affine mapping from the
+/// implicit view directly into that target; KMS does not transform the result.
+typedef struct {
+  size_t struct_size;
+  int64_t render_view_id;
+  uint64_t configuration_generation;
+  double source_physical_x;
+  double source_physical_y;
+  double source_physical_width;
+  double source_physical_height;
+  size_t target_width;
+  size_t target_height;
+  uint32_t scale_120;
+  FlutterTransformation source_to_target_transform;
+} DenialFlutterRenderOutput;
+
+//------------------------------------------------------------------------------
+/// @brief      Atomically replaces Denial's physical raster-target snapshot.
+///
+///             The array is copied synchronously and installed on the raster
+///             thread between frame transactions. Synthetic render view IDs
+///             must be negative and unique. Every entry must belong to the
+///             same non-zero configuration generation. An empty array removes
+///             every physical target.
+///
+/// @param[in]  engine        A running engine instance.
+/// @param[in]  outputs       Complete output snapshot, or null when count is 0.
+/// @param[in]  output_count  Number of entries in `outputs`.
+///
+/// @return the result of the call made to the engine.
+///
+FLUTTER_EXPORT
+FlutterEngineResult DenialFlutterEngineSetRenderOutputs(
+    FLUTTER_API_SYMBOL(FlutterEngine) engine,
+    const DenialFlutterRenderOutput* outputs,
+    size_t output_count);
+
+/// Called on the raster thread after each draw of a Denial physical output.
+/// `scene_changed` is true when the scene itself changed on that output (a
+/// layer changed, moved, appeared or disappeared there) and false when only
+/// external texture content did.
+typedef void (*DenialFlutterSceneChangeCallback)(int64_t render_view_id,
+                                                 bool scene_changed,
+                                                 void* user_data);
+
+//------------------------------------------------------------------------------
+/// @brief      Installs Denial's per-output scene-change report. The callback
+///             is installed on the raster thread ahead of any raster task
+///             posted after this call. `user_data` stays valid until
+///             FlutterEngineShutdown returns.
+///
+FLUTTER_EXPORT
+FlutterEngineResult DenialFlutterEngineSetSceneChangeCallback(
+    FLUTTER_API_SYMBOL(FlutterEngine) engine,
+    DenialFlutterSceneChangeCallback callback,
+    void* user_data);
+
+//------------------------------------------------------------------------------
+/// Callback used to declare whether an external-texture resolve may mutate GL
+/// state or destroy GL/EGL objects. It runs synchronously immediately before
+/// the engine invokes the standard OpenGL external-texture callback for the
+/// same identifier.
+///
+/// Returning false permits the engine to retain its pending Ganesh command
+/// batch and cached GL state across that callback. The embedder must return
+/// true unless the following callback is guaranteed not to call GL.
+typedef bool (*DenialFlutterExternalTextureGlStateCallback)(
+    void* user_data,
+    int64_t texture_identifier);
+
+//------------------------------------------------------------------------------
+/// @brief      Installs Denial's external-texture GL-state preflight callback.
+///
+/// @param[in]  engine     A running OpenGL engine instance.
+/// @param[in]  callback   A non-null synchronous preflight callback.
+/// @param[in]  user_data  Opaque data passed to `callback`.
+///
+/// @return the result of the call made to the engine.
+///
+FLUTTER_EXPORT
+FlutterEngineResult DenialFlutterEngineSetExternalTextureGlStateCallback(
+    FLUTTER_API_SYMBOL(FlutterEngine) engine,
+    DenialFlutterExternalTextureGlStateCallback callback,
+    void* user_data);
+
+// Called once alongside each resolved external image, never for retained
+// paints. Return false for the unmodified image path. The callback must not
+// call GL. Geometry changes require marking the texture frame available.
+typedef bool (*DenialFlutterExternalTexturePresentationCallback)(
+    void* user_data,
+    int64_t texture_identifier,
+    DenialFlutterExternalTexturePresentation* presentation);
+
+FLUTTER_EXPORT
+FlutterEngineResult DenialFlutterEngineSetExternalTexturePresentationCallback(
+    FLUTTER_API_SYMBOL(FlutterEngine) engine,
+    DenialFlutterExternalTexturePresentationCallback callback,
+    void* user_data);
 
 //------------------------------------------------------------------------------
 /// @brief      Schedule a callback to be called after the next frame is drawn.

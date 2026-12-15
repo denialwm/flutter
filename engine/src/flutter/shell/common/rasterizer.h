@@ -5,10 +5,14 @@
 #ifndef FLUTTER_SHELL_COMMON_RASTERIZER_H_
 #define FLUTTER_SHELL_COMMON_RASTERIZER_H_
 
+#include <algorithm>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #include "flutter/common/settings.h"
 #include "flutter/common/task_runners.h"
@@ -85,6 +89,96 @@ enum class DrawSurfaceStatus {
   kDiscarded,
 };
 
+/// An immutable physical-output projection installed by Denial. Source bounds
+/// use the implicit view's physical pixels; the target size is the scanout
+/// buffer's native physical extent. Flutter applies the arbitrary affine
+/// source-to-target transform and KMS scans the result out without transforming
+/// it.
+struct DenialRenderOutput {
+  int64_t render_view_id;
+  uint64_t configuration_generation;
+  DlRect source_physical_bounds;
+  DlISize target_size;
+  uint32_t scale_120;
+  DlMatrix source_to_target_transform;
+
+  bool operator==(const DenialRenderOutput& other) const {
+    return render_view_id == other.render_view_id &&
+           configuration_generation == other.configuration_generation &&
+           source_physical_bounds == other.source_physical_bounds &&
+           target_size == other.target_size && scale_120 == other.scale_120 &&
+           source_to_target_transform == other.source_to_target_transform;
+  }
+
+  bool HasSameTarget(const DenialRenderOutput& other) const {
+    return render_view_id == other.render_view_id &&
+           configuration_generation == other.configuration_generation &&
+           source_physical_bounds == other.source_physical_bounds &&
+           target_size == other.target_size && scale_120 == other.scale_120;
+  }
+};
+
+struct DenialRenderTransaction;
+
+// Requests to draw the latest scene that arrive while a scene rebuild is still
+// open wait for that scene instead of drawing the one before it. The rebuild
+// seals its join when it reaches the rasterizer, or when it ends without one.
+struct DenialRenderJoin {
+  std::mutex mutex;
+  bool sealed = false;
+  std::vector<std::shared_ptr<DenialRenderTransaction>> requests;
+};
+
+// A reservation follows its actual UI/pipeline/raster work, including frames
+// which produce no layer tree. Destruction acknowledges completion on whichever
+// runner owns the final reference; the embedder callback must be thread-safe.
+struct DenialRenderTransaction {
+  std::vector<int64_t> render_view_ids;
+  std::vector<int64_t> texture_identifiers;
+  fml::closure on_begin;
+  fml::closure on_complete;
+  // Set on a scene rebuild only.
+  std::shared_ptr<DenialRenderJoin> join;
+  // Joined requests complete after this transaction's own completion.
+  std::vector<std::shared_ptr<DenialRenderTransaction>> joined;
+
+  // Raster thread, before the outputs are read: takes the joined requests'
+  // outputs and textures into this transaction and begins them.
+  void SealJoin() {
+    if (!join) {
+      return;
+    }
+    std::vector<std::shared_ptr<DenialRenderTransaction>> requests;
+    {
+      std::scoped_lock lock(join->mutex);
+      join->sealed = true;
+      requests.swap(join->requests);
+    }
+    for (auto& request : requests) {
+      for (int64_t view_id : request->render_view_ids) {
+        if (std::find(render_view_ids.begin(), render_view_ids.end(),
+                      view_id) == render_view_ids.end()) {
+          render_view_ids.push_back(view_id);
+        }
+      }
+      texture_identifiers.insert(texture_identifiers.end(),
+                                 request->texture_identifiers.begin(),
+                                 request->texture_identifiers.end());
+      if (request->on_begin) {
+        request->on_begin();
+        request->on_begin = nullptr;
+      }
+      joined.push_back(std::move(request));
+    }
+  }
+
+  ~DenialRenderTransaction() {
+    if (on_complete) {
+      on_complete();
+    }
+  }
+};
+
 // The information to draw to all views of a frame.
 struct FrameItem {
   FrameItem(std::vector<std::unique_ptr<LayerTreeTask>> tasks,
@@ -93,6 +187,7 @@ struct FrameItem {
         frame_timings_recorder(std::move(frame_timings_recorder)) {}
   std::vector<std::unique_ptr<LayerTreeTask>> layer_tree_tasks;
   std::unique_ptr<FrameTimingsRecorder> frame_timings_recorder;
+  std::shared_ptr<DenialRenderTransaction> denial_transaction;
 };
 
 using FramePipeline = Pipeline<FrameItem>;
@@ -256,6 +351,13 @@ class Rasterizer final : public SnapshotDelegate,
   void ClearRenderTargetCache() const;
 
   //----------------------------------------------------------------------------
+  /// @brief      Releases the offscreen targets Impeller keeps from the last
+  ///             frame for the next one to reuse. For an application that
+  ///             has become hidden: its next frame may be a long time away.
+  ///
+  void ReleaseCachedRenderTargets();
+
+  //----------------------------------------------------------------------------
   /// @brief      Gets a weak pointer to the rasterizer. The rasterizer may only
   ///             be accessed on the raster task runner.
   ///
@@ -278,6 +380,27 @@ class Rasterizer final : public SnapshotDelegate,
   /// @param[in]  view_id  The ID of the view.
   ///
   void CollectView(int64_t view_id);
+
+  /// Atomically replaces Denial's physical raster-output snapshot. This method
+  /// runs only on the raster task runner between queued frame transactions.
+  void SetDenialRenderOutputs(std::vector<DenialRenderOutput> outputs);
+
+  /// Reports, after each draw of a Denial physical output, whether the scene
+  /// itself changed there rather than only external texture content. Runs on
+  /// the raster task runner.
+  using DenialSceneChangeCallback =
+      std::function<void(int64_t render_view_id, bool scene_changed)>;
+  void SetDenialSceneChangeCallback(DenialSceneChangeCallback callback);
+
+  /// Selects the physical outputs for the next framework-produced scene.
+  void PrepareDenialRenderOutputs(std::vector<int64_t> render_view_ids,
+                                  std::vector<int64_t> texture_identifiers);
+
+  /// Draws the latest scene directly to the selected physical outputs.
+  void DrawDenialRenderOutputs(
+      std::vector<int64_t> render_view_ids,
+      std::vector<int64_t> texture_identifiers,
+      std::unique_ptr<FrameTimingsRecorder> frame_timings_recorder);
 
   //----------------------------------------------------------------------------
   /// @brief      Returns the last successfully drawn layer tree for the given
@@ -315,6 +438,14 @@ class Rasterizer final : public SnapshotDelegate,
   GrDirectContext* GetGrContext() override;
 
   std::shared_ptr<flutter::TextureRegistry> GetTextureRegistry() override;
+
+  // Marks an external texture and remembers its ID for the next autonomous
+  // reused-layer-tree damage calculation.
+  void MarkTextureFrameAvailable(int64_t texture_id);
+
+  // Denial: what changes in the texture's next frame mark, as unit rects of
+  // the rect it is painted into. A mark without it damages the whole texture.
+  void SetTextureFrameDamage(int64_t texture_id, std::vector<DlRect> rects);
 
   //----------------------------------------------------------------------------
   /// @brief      Takes the next item from the layer tree pipeline and executes
@@ -609,6 +740,8 @@ class Rasterizer final : public SnapshotDelegate,
   std::optional<DrawSurfaceStatus> GetLastDrawStatus(int64_t view_id);
 
  private:
+  friend class RasterizerTestPeer;
+
   // The result status of DoDraw, DrawToSurfaces, and DrawToSurfacesUnsafe.
   enum class DoDrawStatus {
     // The drawing was done without any specified status.
@@ -771,6 +904,15 @@ class Rasterizer final : public SnapshotDelegate,
       FrameTimingsRecorder& frame_timings_recorder,
       std::vector<std::unique_ptr<LayerTreeTask>> tasks);
 
+  std::vector<std::unique_ptr<LayerTreeTask>> ExpandDenialRenderOutputTasks(
+      std::vector<std::unique_ptr<LayerTreeTask>> tasks);
+
+  std::unique_ptr<LayerTreeTask> ReprojectDenialRenderOutputTask(
+      const DenialRenderOutput& output,
+      const LayerTreeTask& previous_task);
+
+  const DenialRenderOutput* FindDenialRenderOutput(int64_t view_id) const;
+
   // Draws the layer tree to the specified view, assuming we have access to the
   // GPU.
   //
@@ -779,6 +921,9 @@ class Rasterizer final : public SnapshotDelegate,
   DrawSurfaceStatus DrawToSurfaceUnsafe(
       int64_t view_id,
       flutter::LayerTree& layer_tree,
+      const flutter::LayerTree* previous_layer_tree,
+      const std::unordered_set<int64_t>* dirty_texture_ids,
+      const TextureDamageMap* texture_damage,
       float device_pixel_ratio,
       std::optional<fml::TimePoint> presentation_time);
 
@@ -797,6 +942,18 @@ class Rasterizer final : public SnapshotDelegate,
   std::unique_ptr<SnapshotSurfaceProducer> snapshot_surface_producer_;
   std::unique_ptr<flutter::CompositorContext> compositor_context_;
   std::unordered_map<int64_t, ViewRecord> view_records_;
+  std::vector<DenialRenderOutput> denial_render_outputs_;
+  uint64_t denial_render_output_generation_ = 0;
+  std::unordered_map<int64_t, std::unique_ptr<LayerTreeTask>>
+      denial_pending_output_tasks_;
+  std::unordered_set<int64_t> denial_selected_render_view_ids_;
+  bool denial_render_selection_pending_ = false;
+  DenialSceneChangeCallback denial_scene_change_callback_;
+  std::unordered_set<int64_t> pending_texture_ids_;
+  // What changed in `pending_texture_ids_`, where the embedder said.
+  TextureDamageMap pending_texture_damage_;
+  // Damage the embedder set for textures' next frame marks.
+  TextureDamageMap pending_frame_damage_;
   fml::closure next_frame_callback_;
   bool user_override_resource_cache_bytes_ = false;
   std::optional<size_t> max_cache_bytes_;

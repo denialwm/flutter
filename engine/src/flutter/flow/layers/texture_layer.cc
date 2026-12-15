@@ -21,9 +21,27 @@ TextureLayer::TextureLayer(const DlPoint& offset,
 
 void TextureLayer::Diff(DiffContext* context, const Layer* old_layer) {
   DiffContext::AutoSubtreeRestore subtree(context);
+  // A clean subtree damaged here changed only through the client's buffer.
+  DiffContext::AutoTextureDamageScope texture_damage(
+      context, !context->IsSubtreeDirty());
+  // The texture's unit rect as Paint draws it.
+  const DlMatrix unit_to_local = DlMatrix::MakeTranslateScale(
+      {size_.width, size_.height, 1}, {offset_.x, offset_.y, 0});
   if (!context->IsSubtreeDirty()) {
     FML_DCHECK(old_layer);
     auto prev = old_layer->as_texture_layer();
+    // A texture that changed where the embedder said damages only that.
+    if (!context->IsTextureDirty(texture_id_) ||
+        context->AddTextureDamage(texture_id_, unit_to_local,
+                                  context->GetOldLayerPaintRegion(prev))) {
+      context->MarkSubtreeHasTextureLayer();
+      context->AddExistingPaintRegion(context->GetOldLayerPaintRegion(prev));
+      const PaintRegion paint_region = context->CurrentSubtreeRegion();
+      context->SetLayerPaintRegion(this, paint_region);
+      context->CacheTexturePaintRegion(texture_id_, paint_region,
+                                       unit_to_local);
+      return;
+    }
     // TODO(knopp) It would be nice to be able to determine that a texture is
     // dirty
     context->MarkSubtreeDirty(context->GetOldLayerPaintRegion(prev));
@@ -35,18 +53,44 @@ void TextureLayer::Diff(DiffContext* context, const Layer* old_layer) {
   // See ContainerLayer::DiffChildren
   // https://github.com/flutter/flutter/issues/92925
   context->MarkSubtreeHasTextureLayer();
-  context->AddLayerBounds(DlRect::MakeOriginSize(offset_, size_));
-  context->SetLayerPaintRegion(this, context->CurrentSubtreeRegion());
+  context->AddTextureLayerBounds(DlRect::MakeOriginSize(offset_, size_));
+  const PaintRegion paint_region = context->CurrentSubtreeRegion();
+  context->SetLayerPaintRegion(this, paint_region);
+  context->CacheTexturePaintRegion(texture_id_, paint_region, unit_to_local);
 }
 
 void TextureLayer::Preroll(PrerollContext* context) {
   set_paint_bounds(DlRect::MakeOriginSize(offset_, size_));
   context->has_texture_layer = true;
   context->renderable_state_flags = LayerStateStack::kCallerCanApplyOpacity;
+  denial_cut_ = -1;
+  if (context->view_embedder &&
+      context->view_embedder->DenialLayeredComposition()) {
+    // External textures are composed directly, never baked into a slice.
+    MutatorsStack mutators;
+    context->state_stack.fill(&mutators);
+    DenialCutEntry entry;
+    entry.kind = DenialCutEntry::Kind::kTexture;
+    entry.texture_id = texture_id_;
+    entry.texture_bounds = paint_bounds();
+    entry.freeze = freeze_;
+    entry.sampling = sampling_;
+    denial_cut_ = context->view_embedder->DenialRegisterCut(
+        std::make_unique<EmbeddedViewParams>(context->state_stack.matrix(),
+                                             size_, mutators),
+        std::move(entry));
+  }
 }
 
 void TextureLayer::Paint(PaintContext& context) const {
   FML_DCHECK(needs_painting(context));
+  if (denial_cut_ >= 0 && context.view_embedder) {
+    DlCanvas* canvas =
+        context.view_embedder->CompositeEmbeddedView(denial_cut_);
+    context.canvas = canvas;
+    context.state_stack.set_delegate(canvas);
+    return;
+  }
 
   std::shared_ptr<Texture> texture =
       context.texture_registry

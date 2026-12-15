@@ -210,7 +210,9 @@ known, it can be explicitly provided to attach via the command-line, e.g.
 
     await super.validateCommand();
 
-    final Device? targetDevice = await findTargetDevice();
+    final Device? targetDevice = await findTargetDevice(
+      includeDevicesUnsupportedByProject: debugPort != null || debugUri != null,
+    );
     if (targetDevice == null) {
       throwToolExit(null);
     }
@@ -249,7 +251,9 @@ known, it can be explicitly provided to attach via the command-line, e.g.
 
   @override
   Future<FlutterCommandResult> runCommand() async {
-    final Device? device = await findTargetDevice();
+    final Device? device = await findTargetDevice(
+      includeDevicesUnsupportedByProject: debugPort != null || debugUri != null,
+    );
 
     if (device == null) {
       throwToolExit('Did not find any valid target devices.');

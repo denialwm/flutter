@@ -5,15 +5,20 @@
 #ifndef FLUTTER_FLOW_EMBEDDED_VIEWS_H_
 #define FLUTTER_FLOW_EMBEDDED_VIEWS_H_
 
+#include <array>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <variant>
 #include <vector>
 
 #include "display_list/geometry/dl_geometry_types.h"
 #include "display_list/geometry/dl_path.h"
+#include "flutter/common/graphics/texture.h"
 #include "flutter/display_list/dl_builder.h"
+#include "flutter/display_list/effects/image_filters/dl_window_surface_filter.h"
 #include "flutter/display_list/geometry/dl_geometry_conversions.h"
+#include "flutter/display_list/geometry/dl_region.h"
 #include "flutter/flow/surface_frame.h"
 #include "flutter/fml/memory/ref_counted.h"
 #include "flutter/fml/raster_thread_merger.h"
@@ -31,6 +36,8 @@ class AiksContext;
 class GrDirectContext;
 
 namespace flutter {
+
+class BackdropFilterCacheState;
 
 enum class MutatorType {
   kClipRect,
@@ -396,10 +403,18 @@ class DisplayListEmbedderViewSlice : public EmbedderViewSlice {
   void dispatch(DlOpReceiver& receiver);
   bool is_empty();
   bool recording_ended();
+  // Denial layered composition retains slice textures across frames by
+  // comparing the recorded display lists. Valid after end_recording().
+  const sk_sp<DisplayList>& display_list() const { return display_list_; }
+  // Records without the rtree that getRegion() derives the paint region from;
+  // the region is then the recorded bounds. Only before anything is recorded.
+  void RecordWithoutRegion();
 
  private:
+  const DlRect view_bounds_;
   std::unique_ptr<DisplayListBuilder> builder_;
   sk_sp<DisplayList> display_list_;
+  mutable std::optional<DlRegion> bounds_region_;
 };
 
 // Facilitates embedding of platform views within the flow layer tree.
@@ -429,10 +444,144 @@ class DisplayListEmbedderViewSlice : public EmbedderViewSlice {
 //   2. For each view to be drawn, call |PrepareFlutterView|, then
 //   |SubmitFlutterView|.
 //   3. At the end of a frame, if |GetUsedThisFrame| is true, call |EndFrame|.
+// A Denial composition cut. In layered composition the flow layers that read
+// the scene below them (window surfaces, backdrop filters) or that scan out
+// external textures do not paint inline. They end the current engine-rendered
+// slice, register one of these entries, and continue painting into the next
+// slice. The embedder later composes slices and cut entries in paint order.
+struct DenialCutEntry {
+  enum class Kind {
+    // A client window: material, frame, rounded edges and client texture.
+    kWindowSurface,
+    // Opens a backdrop save layer; the following slice is its content.
+    kMaterialBegin,
+    // Closes the save layer opened by `begin_cut`.
+    kMaterialEnd,
+    // An external texture drawn without window treatment.
+    kTexture,
+    // Splits engine-rendered layers into a new slice without emitting a cut
+    // to composition (keeps static full-screen backdrops cached separately
+    // from dynamic foreground layers).
+    kSliceBreak,
+  };
+  Kind kind = Kind::kTexture;
+  // kWindowSurface and kMaterialBegin (window child mode).
+  std::shared_ptr<const DlWindowSurfaceFilter> window;
+  DlRect window_bounds;
+  DlRect content_bounds;
+  // kWindowSurface and kTexture.
+  int64_t texture_id = -1;
+  DlRect texture_bounds;
+  DlMatrix texture_transform;
+  DlImageSampling sampling = DlImageSampling::kLinear;
+  DlScalar surface_opacity = 1;
+  bool freeze = false;
+  // kMaterialBegin.
+  std::shared_ptr<DlImageFilter> filter;
+  DlRect bounds;
+  DlBlendMode blend_mode = DlBlendMode::kSrcOver;
+  std::optional<DlRect> content_clip;
+  // kWindowSurface and kMaterialBegin: the layer's backdrop snapshot cache.
+  // Its token is read when composing, so a texture-only recomposition sees
+  // the invalidations of that frame's damage pass. `backdrop_id` is the
+  // fallback when the layer prepared no cache state.
+  std::shared_ptr<BackdropFilterCacheState> backdrop_cache;
+  std::optional<int64_t> backdrop_id;
+  // kMaterialBegin of frozen glass (FrozenGlassLayer): `filter` is glass
+  // that refracts and lights `frozen_frost`, a frost made once for a whole
+  // scene covering `frozen_frost_rect` (local), instead of a blur of the
+  // scene below. `frozen_overlay` (premultiplied RGBA) is drawn over the
+  // material within its shape and `frozen_opacity` fades the material. The
+  // layer's children, recorded when it paints, draw the same: the engine
+  // draws them when it composes the cut itself. The material has no
+  // content.
+  sk_sp<DlImage> frozen_frost;
+  DlRect frozen_frost_rect;
+  std::array<DlScalar, 4> frozen_overlay = {0, 0, 0, 0};
+  DlScalar frozen_opacity = 1;
+  std::shared_ptr<sk_sp<DisplayList>> frozen_picture;
+  // kMaterialEnd.
+  int64_t begin_cut = -1;
+};
+
+// How a Denial output view is drawn this frame.
+enum class DenialOutputMode {
+  // Layers paint inline into the root slice, clipped to the frame damage.
+  kDirect,
+  // Layers register cuts; engine slices are recorded in full, re-rendered
+  // when changed, and composed with the cuts inside the frame damage.
+  kLayeredBuild,
+  // The layer tree is unchanged and only external textures are dirty: the
+  // entries retained by the last build are composed again inside the damage
+  // without Preroll or Paint.
+  kRecompose,
+};
+
 class ExternalViewEmbedder {
   // TODO(cyanglaz): Make embedder own the `EmbeddedViewParams`.
 
  public:
+  struct PreparedRenderTarget {
+    // nullopt means that the selected backing store's contents are unknown.
+    // An empty region means that it already represents the current scene.
+    std::optional<DlRegion> existing_damage;
+  };
+
+  // True while the view being prerolled or painted composes Denial cuts
+  // through the embedder instead of painting them inline.
+  virtual bool DenialLayeredComposition() const { return false; }
+
+  // Registers a cut during Preroll, in paint order. Returns the identifier
+  // that Paint passes to CompositeEmbeddedView to start the next slice.
+  virtual int64_t DenialRegisterCut(std::unique_ptr<EmbeddedViewParams> params,
+                                    DenialCutEntry entry) {
+    return -1;
+  }
+
+  // Optionally splits the current slice around a DisplayListLayer during
+  // Preroll so static full-screen backdrops stay cached across foreground
+  // repaints and large sliding layers can be placed independently. Returns
+  // a cut id to execute before this layer (or -1), and may write a cut id to
+  // a prior layer's `after_cut_slot` to close the previous slice cleanly
+  // before a deeper container pushes dynamic transforms.
+  virtual int64_t DenialMaybeBreakSlice(const DlRect& device_bounds,
+                                        bool can_split,
+                                        size_t state_depth,
+                                        int64_t* after_cut_slot) {
+    return -1;
+  }
+
+  // Chooses how a Denial output view draws `layer_tree` (an identity only,
+  // never dereferenced), after PrepareFlutterView. `texture_only` means the
+  // tree is the view's last one and only external textures changed.
+  virtual DenialOutputMode DenialBeginOutputFrame(int64_t flutter_view_id,
+                                                  const void* layer_tree,
+                                                  bool texture_only) {
+    return DenialOutputMode::kDirect;
+  }
+
+  // Damage planning: whether the Denial scene composer, which composes this
+  // frame, holds the backdrop made from `token` (see pin_backdrop in
+  // embedder.h).
+  virtual bool DenialPinBackdrop(int64_t token) { return false; }
+
+  // Whether the last Denial frame of `flutter_view_id` was not presented
+  // (not composed, declined or refused by the embedder), clearing it. The
+  // rasterizer then keeps the view's tree and draws it again on the next
+  // output tick instead of counting the frame as drawn.
+  virtual bool DenialTakeSubmitFailure(int64_t flutter_view_id) {
+    return false;
+  }
+
+  // Composes the retained entries of a kRecompose frame inside the frame's
+  // buffer damage, presents and submits `frame`.
+  virtual void DenialRecompose(
+      int64_t flutter_view_id,
+      const std::shared_ptr<impeller::AiksContext>& aiks_context,
+      std::unique_ptr<SurfaceFrame> frame) {
+    frame->Submit();
+  }
+
   ExternalViewEmbedder() = default;
 
   virtual ~ExternalViewEmbedder() = default;
@@ -451,6 +600,13 @@ class ExternalViewEmbedder {
   // return one here. This canvas takes priority over the canvas materialized
   // from the on-screen render target.
   virtual DlCanvas* GetRootCanvas() = 0;
+
+  // Maps the supplied root canvas to its eventual render target. Recording
+  // embedders may apply this transform only during submission. Unknown mappings
+  // cannot safely use render-target snapshots to narrow layer-tree damage.
+  virtual std::optional<DlMatrix> GetRootCanvasToRenderTargetTransform() const {
+    return std::nullopt;
+  }
 
   // Call this in-lieu of |SubmitFlutterView| to clear pre-roll state and
   // sets the stage for the next pre-roll.
@@ -481,8 +637,27 @@ class ExternalViewEmbedder {
   virtual DlCanvas* CompositeEmbeddedView(int64_t platform_view_id) = 0;
 
   // Prepare for a view to be drawn.
+  virtual void PrepareFlutterView(int64_t flutter_view_id,
+                                  DlISize frame_size,
+                                  double device_pixel_ratio) {
+    PrepareFlutterView(frame_size, device_pixel_ratio);
+  }
+
+  // Legacy preparation entry point retained for embedders whose root-surface
+  // state is independent of the target Flutter view.
   virtual void PrepareFlutterView(DlISize frame_size,
                                   double device_pixel_ratio) = 0;
+
+  // Denial's synthetic output tasks must select their persistent FBO before
+  // layer-tree diffing because buffer-age repair is specific to that target.
+  // Other external-view embedders retain their ordinary late acquisition.
+  virtual std::optional<PreparedRenderTarget> PrepareDenialRenderTarget(
+      int64_t flutter_view_id,
+      GrDirectContext* context,
+      const std::shared_ptr<impeller::AiksContext>& aiks_context,
+      const std::shared_ptr<TextureRegistry>& texture_registry) {
+    return std::nullopt;
+  }
 
   // Submits the content stored since |PrepareFlutterView| to the specified
   // Flutter view.

@@ -52,6 +52,10 @@ class IMockGLESImpl {
                                     GLenum textarget,
                                     GLuint texture,
                                     GLint level) {}
+  virtual void FramebufferRenderbuffer(GLenum target,
+                                       GLenum attachment,
+                                       GLenum renderbuffertarget,
+                                       GLuint renderbuffer) {}
   virtual GLenum CheckFramebufferStatus(GLenum target) {
     return GL_FRAMEBUFFER_COMPLETE;
   }
@@ -88,6 +92,7 @@ class IMockGLESImpl {
                                 GLboolean transpose,
                                 const GLfloat* value) {}
   virtual void GenQueriesEXT(GLsizei n, GLuint* ids) {}
+  virtual void QueryCounterEXT(GLuint id, GLenum target) {}
   virtual void BeginQueryEXT(GLenum target, GLuint id) {}
   virtual void EndQueryEXT(GLuint id) {}
   virtual void GetQueryObjectuivEXT(GLuint id, GLenum target, GLuint* result) {}
@@ -185,10 +190,24 @@ class IMockGLESImpl {
                                  GLenum dpfail,
                                  GLenum dppass) {}
   virtual void StencilMaskSeparate(GLenum face, GLuint mask) {}
+  virtual GLsync FenceSync(GLenum condition, GLbitfield flags) {
+    return nullptr;
+  }
+  virtual void WaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout) {}
+  virtual void DeleteSync(GLsync sync) {}
 };
 
 class MockGLESImpl : public IMockGLESImpl {
  public:
+  MOCK_METHOD(GLsync,
+              FenceSync,
+              (GLenum condition, GLbitfield flags),
+              (override));
+  MOCK_METHOD(void,
+              WaitSync,
+              (GLsync sync, GLbitfield flags, GLuint64 timeout),
+              (override));
+  MOCK_METHOD(void, DeleteSync, (GLsync sync), (override));
   MOCK_METHOD(void,
               DeleteTextures,
               (GLsizei size, const GLuint* queries),
@@ -234,6 +253,13 @@ class MockGLESImpl : public IMockGLESImpl {
                GLenum textarget,
                GLuint texture,
                GLint level),
+              (override));
+  MOCK_METHOD(void,
+              FramebufferRenderbuffer,
+              (GLenum target,
+               GLenum attachment,
+               GLenum renderbuffertarget,
+               GLuint renderbuffer),
               (override));
   MOCK_METHOD(GLenum, CheckFramebufferStatus, (GLenum target), (override));
   MOCK_METHOD(void,
@@ -293,6 +319,7 @@ class MockGLESImpl : public IMockGLESImpl {
                const GLfloat* value),
               (override));
   MOCK_METHOD(void, GenQueriesEXT, (GLsizei n, GLuint* ids), (override));
+  MOCK_METHOD(void, QueryCounterEXT, (GLuint id, GLenum target), (override));
   MOCK_METHOD(void, BeginQueryEXT, (GLenum target, GLuint id), (override));
   MOCK_METHOD(void, EndQueryEXT, (GLuint id), (override));
   MOCK_METHOD(void,

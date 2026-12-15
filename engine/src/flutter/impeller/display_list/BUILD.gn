@@ -2,7 +2,59 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//flutter/common/config.gni")
 import("//flutter/impeller/tools/impeller.gni")
+import("//flutter/shell/config.gni")
+
+# Mock GL only: no display, window, pixel readback, or playground.
+impeller_component("window_backdrop_unittests") {
+  target_type = "executable"
+  testonly = true
+  sources = [
+    "../renderer/backend/gles/test/mock_gles.cc",
+    "../renderer/backend/gles/test/mock_gles.h",
+    "static_picture_cache_unittests.cc",
+    "window_backdrop_unittests.cc",
+  ]
+  deps = [
+    ":display_list",
+    "../renderer/backend/gles",
+    "//flutter/third_party/googletest:gmock",
+    "//flutter/third_party/googletest:gtest_main",
+  ]
+}
+
+# Real GLES (ANGLE on SwiftShader): static picture cache pixels against live.
+if (enable_unittests && shell_enable_gl) {
+  impeller_component("static_picture_cache_pixel_unittests") {
+    target_type = "executable"
+    testonly = true
+    sources = [ "static_picture_cache_pixel_unittests.cc" ]
+    deps = [
+      ":display_list",
+      "../renderer/backend/gles",
+      "//flutter/testing:opengl",
+      "//flutter/third_party/googletest:gtest_main",
+    ]
+  }
+}
+
+# Headless Impeller Vulkan golden pixel + timing generator for Denial Stagecraft
+# direct-draw differential validation.
+if (enable_unittests && shell_enable_vulkan) {
+  impeller_component("denial_dl_golden_bench") {
+    target_type = "executable"
+    testonly = true
+    sources = [ "denial_dl_golden_bench.cc" ]
+    deps = [
+      ":display_list",
+      "../renderer/backend/vulkan",
+      "../tessellator",
+      "//flutter/txt",
+    ]
+    libs = [ "dl" ]
+  }
+}
 
 impeller_component("skia_conversions") {
   sources = [
@@ -24,6 +76,8 @@ impeller_component("display_list") {
   sources = [
     "aiks_context.cc",
     "aiks_context.h",
+    "backdrop_graph.cc",
+    "backdrop_graph.h",
     "canvas.cc",
     "canvas.h",
     "color_filter.cc",
@@ -46,6 +100,8 @@ impeller_component("display_list") {
     "nine_patch_converter.h",
     "paint.cc",
     "paint.h",
+    "static_picture_cache.cc",
+    "static_picture_cache.h",
   ]
 
   public_deps = [
@@ -61,6 +117,11 @@ impeller_component("display_list") {
 
   if (impeller_supports_rendering) {
     public_deps += [ "//flutter/impeller/runtime_stage" ]
+  }
+
+  # The static picture cache stores snapshots bottom-up under a GLES output.
+  if (impeller_enable_opengles) {
+    deps += [ "../renderer/backend/gles" ]
   }
 
   if (!defined(defines)) {
@@ -85,6 +146,7 @@ template("display_list_unittests_component") {
     "aiks_dl_text_unittests.cc",
     "aiks_dl_unittests.cc",
     "aiks_dl_vertices_unittests.cc",
+    "backdrop_graph_unittests.cc",
     "dl_golden_blur_unittests.cc",
     "dl_golden_unittests.cc",
     "dl_playground.cc",

@@ -23,6 +23,11 @@ VsyncWaiter::VsyncWaiter(const TaskRunners& task_runners)
 
 VsyncWaiter::~VsyncWaiter() = default;
 
+void VsyncWaiter::SetVsyncCompletionCallback(fml::closure callback) {
+  std::scoped_lock lock(callback_mutex_);
+  vsync_completion_callback_ = std::move(callback);
+}
+
 // Public method invoked by the animator.
 void VsyncWaiter::AsyncWaitForVsync(const Callback& callback) {
   if (!callback) {
@@ -50,10 +55,12 @@ void VsyncWaiter::FireCallback(fml::TimePoint frame_start_time,
   FML_DCHECK(fml::TimePoint::Now() >= frame_start_time);
 
   Callback callback;
+  fml::closure on_complete;
 
   {
     std::scoped_lock lock(callback_mutex_);
     callback_.swap(callback);
+    on_complete = vsync_completion_callback_;
   }
 
   if (!callback) {
@@ -61,6 +68,9 @@ void VsyncWaiter::FireCallback(fml::TimePoint frame_start_time,
     // request we did not make. This is a paranoid check but we still want to
     // make sure we catch misbehaving vsync implementations.
     TRACE_EVENT_INSTANT0("flutter", "MismatchedFrameCallback");
+    if (on_complete) {
+      task_runners_.GetUITaskRunner()->PostTask(std::move(on_complete));
+    }
     return;
   }
 
@@ -97,6 +107,9 @@ void VsyncWaiter::FireCallback(fml::TimePoint frame_start_time,
 
       ResumeDartEventLoopTasks(ui_task_queue_id);
     });
+  }
+  if (on_complete) {
+    task_runners_.GetUITaskRunner()->PostTask(std::move(on_complete));
   }
 }
 

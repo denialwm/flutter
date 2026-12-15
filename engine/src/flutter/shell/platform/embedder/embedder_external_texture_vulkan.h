@@ -95,9 +95,11 @@ class EmbedderExternalTextureVulkan : public flutter::Texture {
                                 GrDirectContext* context,
                                 impeller::AiksContext* aiks_context,
                                 const SkISize& size);
+#if !SLIMPELLER
   sk_sp<DlImage> ResolveTextureSkia(int64_t texture_id,
                                     GrDirectContext* context,
                                     const SkISize& size);
+#endif  // !SLIMPELLER
 #if IMPELLER_SUPPORTS_RENDERING
   sk_sp<DlImage> ResolveTextureImpeller(int64_t texture_id,
                                         impeller::AiksContext* aiks_context,

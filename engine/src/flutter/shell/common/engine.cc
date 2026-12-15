@@ -143,6 +143,11 @@ std::unique_ptr<Engine> Engine::Spawn(
 
 Engine::~Engine() = default;
 
+void Engine::SetDenialRenderTransaction(
+    std::shared_ptr<DenialRenderTransaction> transaction) {
+  animator_->SetDenialRenderTransaction(std::move(transaction));
+}
+
 fml::TaskRunnerAffineWeakPtr<Engine> Engine::GetWeakPtr() const {
   return weak_factory_.GetWeakPtr();
 }
@@ -672,6 +677,10 @@ void Engine::SetDisplays(const std::vector<DisplayData>& displays) {
 
 void Engine::ShutdownPlatformIsolates() {
   runtime_controller_->ShutdownPlatformIsolates();
+}
+
+void Engine::DrainPendingImageTasks(fml::closure completion) {
+  image_decoder_->DrainPendingTasks(std::move(completion));
 }
 
 void Engine::FlushMicrotaskQueue() {

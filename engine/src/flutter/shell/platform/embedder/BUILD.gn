@@ -60,6 +60,8 @@ template("embedder_source_set") {
       "embedder.cc",
       "embedder_engine.cc",
       "embedder_engine.h",
+      "embedder_external_texture_presentation.cc",
+      "embedder_external_texture_presentation.h",
       "embedder_external_texture_resolver.cc",
       "embedder_external_texture_resolver.h",
       "embedder_external_view.cc",
@@ -118,9 +120,14 @@ template("embedder_source_set") {
       sources += [
         "embedder_external_texture_gl.cc",
         "embedder_external_texture_gl.h",
-        "embedder_surface_gl_skia.cc",
-        "embedder_surface_gl_skia.h",
       ]
+
+      if (!slimpeller) {
+        sources += [
+          "embedder_surface_gl_skia.cc",
+          "embedder_surface_gl_skia.h",
+        ]
+      }
 
       if (impeller_supports_rendering) {
         sources += [
@@ -169,9 +176,14 @@ template("embedder_source_set") {
       sources += [
         "embedder_external_texture_vulkan.cc",
         "embedder_external_texture_vulkan.h",
-        "embedder_surface_vulkan.cc",
-        "embedder_surface_vulkan.h",
       ]
+
+      if (!slimpeller) {
+        sources += [
+          "embedder_surface_vulkan.cc",
+          "embedder_surface_vulkan.h",
+        ]
+      }
 
       if (impeller_supports_rendering) {
         sources += [

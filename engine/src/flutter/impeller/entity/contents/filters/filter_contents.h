@@ -48,7 +48,8 @@ class FilterContents : public Contents {
       Entity::TileMode tile_mode = Entity::TileMode::kDecal,
       std::optional<Rect> bounds = std::nullopt,
       BlurStyle mask_blur_style = BlurStyle::kNormal,
-      const Geometry* mask_geometry = nullptr);
+      const Geometry* mask_geometry = nullptr,
+      Scalar downsample_scale = 1.0f);
 
   static std::shared_ptr<FilterContents> MakeBorderMaskBlur(
       FilterInput::Ref input,
@@ -194,6 +195,13 @@ class FilterContents : public Contents {
   ///         is used in this case.
   virtual void SetRenderingMode(Entity::RenderingMode rendering_mode);
 
+  // Marks a filter graph as originating from backdrop-filter semantics. This
+  // does not affect rendering; it preserves enough meaning for audit labels to
+  // distinguish backdrop convolution from unrelated image and mask filters.
+  virtual void SetIsBackdropFilter(bool is_backdrop_filter);
+
+  bool IsBackdropFilter() const;
+
  private:
   /// @brief  Internal utility method for |GetLocalCoverage| that computes
   ///         the output coverage of this filter across the specified inputs,
@@ -252,6 +260,7 @@ class FilterContents : public Contents {
   FilterInput::Vector inputs_;
   Matrix effect_transform_ = Matrix();
   Matrix local_to_pass_transform_ = Matrix();
+  bool is_backdrop_filter_ = false;
 
   FilterContents(const FilterContents&) = delete;
 

@@ -8,6 +8,10 @@
 #include "gtest/gtest.h"
 #include "impeller/core/device_buffer.h"
 #include "impeller/core/formats.h"
+#include "impeller/entity/contents/content_context.h"
+#include "impeller/entity/gles/entity_shaders_gles.h"
+#include "impeller/entity/gles/framebuffer_blend_shaders_gles.h"
+#include "impeller/entity/gles/modern_shaders_gles.h"
 #include "impeller/renderer/backend/gles/command_buffer_gles.h"
 #include "impeller/renderer/backend/gles/context_gles.h"
 #include "impeller/renderer/backend/gles/pipeline_gles.h"
@@ -79,6 +83,79 @@ struct RenderPassGLESContext {
   std::shared_ptr<PipelineGLES> pipeline;
 };
 }  // namespace
+
+TEST(RenderPassGLESTest, DirectGlassPipelineRetainsDepthClipping) {
+  // Exercise the production pipeline variant cache with mocked GL calls.
+  // No window, real graphics context, draw, or pixel readback is needed.
+  const ProcTableGLES::Resolver resolver = [](const char* name) -> void* {
+    if (strcmp(name, "glCreateShader") == 0) {
+      return reinterpret_cast<void*>(+[](GLenum) -> GLuint { return 1; });
+    }
+    if (strcmp(name, "glCreateProgram") == 0) {
+      return reinterpret_cast<void*>(+[]() -> GLuint { return 1; });
+    }
+    if (strcmp(name, "glIsProgram") == 0) {
+      return reinterpret_cast<void*>(
+          +[](GLuint) -> GLboolean { return GL_TRUE; });
+    }
+    if (strcmp(name, "glGetShaderiv") == 0) {
+      return reinterpret_cast<void*>(+[](GLuint, GLenum query, GLint* value) {
+        *value = query == GL_COMPILE_STATUS ? GL_TRUE : 0;
+      });
+    }
+    if (strcmp(name, "glGetProgramiv") == 0) {
+      return reinterpret_cast<void*>(+[](GLuint, GLenum query, GLint* value) {
+        *value = query == GL_LINK_STATUS ? GL_TRUE : 0;
+      });
+    }
+    return kMockResolverGLES(name);
+  };
+  auto mock_gl = MockGLES::Init(std::nullopt, "OpenGL ES 2.0", resolver);
+  auto context =
+      ContextGLES::Create(Flags{}, std::make_unique<ProcTableGLES>(resolver),
+                          {std::make_shared<fml::NonOwnedMapping>(
+                               impeller_entity_shaders_gles_data,
+                               impeller_entity_shaders_gles_length),
+                           std::make_shared<fml::NonOwnedMapping>(
+                               impeller_modern_shaders_gles_data,
+                               impeller_modern_shaders_gles_length),
+                           std::make_shared<fml::NonOwnedMapping>(
+                               impeller_framebuffer_blend_shaders_gles_data,
+                               impeller_framebuffer_blend_shaders_gles_length)},
+                          false);
+  ASSERT_TRUE(context);
+  auto worker = std::make_shared<MockWorker>();
+  context->AddReactorWorker(worker);
+  ContentContext renderer(context, nullptr);
+  ASSERT_TRUE(renderer.IsValid());
+
+  ContentContextOptions options;
+  options.sample_count = SampleCount::kCount1;
+  options.color_attachment_pixel_format =
+      renderer.GetDeviceCapabilities().GetDefaultColorFormat();
+  options.primitive_type = PrimitiveType::kTriangleStrip;
+  options.blend_mode = BlendMode::kSrc;
+  options.depth_compare = CompareFunction::kGreaterEqual;
+  options.stencil_mode = ContentContextOptions::StencilMode::kIgnore;
+  // Resolve an offscreen variant first, as cached material rendering does.
+  options.has_depth_stencil_attachments = false;
+  auto offscreen = renderer.GetGlassPipeline(options);
+  ASSERT_TRUE(offscreen);
+  EXPECT_FALSE(
+      offscreen->GetDescriptor().GetDepthStencilAttachmentDescriptor());
+
+  options.has_depth_stencil_attachments = true;
+  auto direct = renderer.GetGlassPipeline(options);
+  ASSERT_TRUE(direct);
+  const auto& descriptor = direct->GetDescriptor();
+  ASSERT_TRUE(descriptor.GetDepthStencilAttachmentDescriptor());
+  EXPECT_EQ(descriptor.GetDepthStencilAttachmentDescriptor()->depth_compare,
+            CompareFunction::kGreaterEqual);
+  EXPECT_TRUE(descriptor.GetFrontStencilAttachmentDescriptor());
+  EXPECT_NE(descriptor.GetDepthPixelFormat(), PixelFormat::kUnknown);
+  EXPECT_NE(descriptor.GetStencilPixelFormat(), PixelFormat::kUnknown);
+  EXPECT_EQ(renderer.GetGlassPipeline(options), direct);
+}
 
 TEST_P(RenderPassGLESWithDiscardFrameBufferExtTest, DiscardFramebufferExt) {
   auto mock_gl_impl = std::make_unique<NiceMock<MockGLESImpl>>();
@@ -231,6 +308,76 @@ TEST(RenderPassGLESTest, ResolvingMultisampleTextureCachesResolveFBO) {
   }
 }
 
+TEST(RenderPassGLESTest, CachedFBOFollowsTheDepthStencilOfEachPass) {
+  auto mock_gl_impl = std::make_unique<NiceMock<MockGLESImpl>>();
+  auto& mock_gl_impl_ref = *mock_gl_impl;
+  auto mock_gl =
+      MockGLES::Init(std::move(mock_gl_impl), std::nullopt, "OpenGL ES 3.0");
+
+  auto context = CreateFakeGLESContext();
+  auto dummy_worker = std::make_shared<MockWorker>();
+  context->AddReactorWorker(dummy_worker);
+  auto reactor = context->GetReactor();
+  const auto command_buffer =
+      std::static_pointer_cast<Context>(context)->CreateCommandBuffer();
+
+  // A retained color texture (a Denial layered slice) gets new transient
+  // depth/stencil for each render. Its cached FBO must not keep the first
+  // render's, which are gone, or later renders lose clips and fill rules.
+  auto color = std::make_shared<TextureGLES>(
+      reactor, TextureDescriptor{.storage_mode = StorageMode::kDevicePrivate,
+                                 .format = PixelFormat::kR8G8B8A8UNormInt,
+                                 .size = {10, 10},
+                                 .usage = TextureUsage::kRenderTarget |
+                                          TextureUsage::kShaderRead});
+  const TextureDescriptor depth_stencil_desc{
+      .format = PixelFormat::kD24UnormS8Uint,
+      .size = {10, 10},
+      .usage = TextureUsage::kRenderTarget};
+  const auto encode = [&](const std::shared_ptr<Texture>& depth_stencil) {
+    RenderTarget target;
+    ColorAttachment color0;
+    color0.texture = color;
+    color0.load_action = LoadAction::kClear;
+    color0.store_action = StoreAction::kStore;
+    target.SetColorAttachment(color0, 0);
+    if (depth_stencil) {
+      DepthAttachment depth;
+      depth.texture = depth_stencil;
+      depth.load_action = LoadAction::kClear;
+      depth.store_action = StoreAction::kDontCare;
+      target.SetDepthAttachment(depth);
+      StencilAttachment stencil;
+      stencil.texture = depth_stencil;
+      stencil.load_action = LoadAction::kClear;
+      stencil.store_action = StoreAction::kDontCare;
+      target.SetStencilAttachment(stencil);
+    }
+    const auto render_pass = command_buffer->CreateRenderPass(target);
+    ASSERT_TRUE(render_pass->EncodeCommands());
+    ASSERT_TRUE(reactor->React());
+  };
+
+  EXPECT_CALL(mock_gl_impl_ref, CheckFramebufferStatus(_))
+      .WillRepeatedly(Return(GL_FRAMEBUFFER_COMPLETE));
+  EXPECT_CALL(mock_gl_impl_ref, GenFramebuffers(_, _)).Times(1);
+  // Attached by the first pass, again for the new pair, and detached for the
+  // pass without one. Passes that repeat the cached state attach nothing.
+  for (const GLenum attachment : {GL_DEPTH_ATTACHMENT, GL_STENCIL_ATTACHMENT}) {
+    EXPECT_CALL(
+        mock_gl_impl_ref,
+        FramebufferRenderbuffer(GL_FRAMEBUFFER, attachment, GL_RENDERBUFFER, _))
+        .Times(3);
+  }
+
+  const auto first = std::make_shared<TextureGLES>(reactor, depth_stencil_desc);
+  encode(first);
+  encode(first);
+  encode(std::make_shared<TextureGLES>(reactor, depth_stencil_desc));
+  encode(nullptr);
+  encode(nullptr);
+}
+
 class RenderPassGLESCommandTest : public ::testing::Test {
  protected:
   // Builds a mock OpenGL ES context with a render pass and a minimal
@@ -342,6 +489,58 @@ TEST_F(RenderPassGLESCommandTest, ViewportCachedAcrossCommands) {
 
   EXPECT_TRUE(render_pass->EncodeCommands());
   EXPECT_TRUE(reactor->React());
+}
+
+TEST_F(RenderPassGLESCommandTest, ScissorCachedOnlyWithinRenderPass) {
+  auto ctx = CreateRenderPassGLESContext();
+  auto& gl = ctx.mock_gl_impl_ref;
+  const auto& pipeline = ctx.pipeline;
+  const IRect32 first = IRect32::MakeXYWH(10, 20, 30, 40);
+  const IRect32 second = IRect32::MakeXYWH(12, 20, 30, 40);
+
+  const auto draw = [&](const std::shared_ptr<RenderPass>& pass,
+                        const IRect32& scissor) {
+    pass->SetPipeline(PipelineRef(pipeline));
+    pass->SetElementCount(1);
+    pass->SetIndexBuffer({}, IndexType::kNone);
+    pass->SetScissor(scissor);
+    EXPECT_TRUE(pass->Draw().ok());
+  };
+
+  draw(ctx.render_pass, first);
+  draw(ctx.render_pass, first);
+  draw(ctx.render_pass, second);
+
+  // A new pass starts with disabled scissoring, even when its first rectangle
+  // matches the previous pass's last rectangle.
+  auto next_pass =
+      ctx.command_buffer->CreateRenderPass(ctx.render_pass->GetRenderTarget());
+  draw(next_pass, second);
+
+  // A wrapped FBO uses the opposite Y conversion from an offscreen pass.
+  TextureDescriptor wrapped_desc;
+  wrapped_desc.storage_mode = StorageMode::kDevicePrivate;
+  wrapped_desc.format = PixelFormat::kR8G8B8A8UNormInt;
+  wrapped_desc.size = {100, 100};
+  wrapped_desc.usage = TextureUsage::kRenderTarget;
+  RenderTarget wrapped_target;
+  ColorAttachment wrapped_color;
+  wrapped_color.texture = TextureGLES::WrapFBO(ctx.reactor, wrapped_desc, 1);
+  wrapped_target.SetColorAttachment(wrapped_color, 0);
+  auto wrapped_pass = ctx.command_buffer->CreateRenderPass(wrapped_target);
+  draw(wrapped_pass, first);
+
+  EXPECT_CALL(gl, Enable(_)).Times(::testing::AnyNumber());
+  EXPECT_CALL(gl, Enable(GL_SCISSOR_TEST)).Times(3);
+  EXPECT_CALL(gl, Scissor(_, _, _, _)).Times(0);
+  EXPECT_CALL(gl, Scissor(10, 20, 30, 40)).Times(1);
+  EXPECT_CALL(gl, Scissor(12, 20, 30, 40)).Times(2);
+  EXPECT_CALL(gl, Scissor(10, 40, 30, 40)).Times(1);
+
+  EXPECT_TRUE(ctx.render_pass->EncodeCommands());
+  EXPECT_TRUE(next_pass->EncodeCommands());
+  EXPECT_TRUE(wrapped_pass->EncodeCommands());
+  EXPECT_TRUE(ctx.reactor->React());
 }
 
 TEST_F(RenderPassGLESCommandTest,

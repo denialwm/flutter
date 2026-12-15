@@ -3,10 +3,71 @@
 // found in the LICENSE file.
 
 #include "impeller/entity/render_target_cache.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdlib>
+#include <utility>
+
 #include "impeller/core/formats.h"
+#include "impeller/renderer/context.h"
 #include "impeller/renderer/render_target.h"
 
 namespace impeller {
+
+namespace {
+
+bool IsGlassTargetRetentionRequested() {
+  static const bool requested = [] {
+    const char* value = std::getenv("DENIA_GLASS_RETAIN_TARGETS");
+    return value && value[0] == '1' && value[1] == '\0';
+  }();
+  return requested;
+}
+
+bool IsGlassTargetRetentionByBudgetRequested() {
+  static const bool requested = [] {
+    const char* value = std::getenv("DENIA_GLASS_RETAIN_TARGETS_BY_BUDGET");
+    return value && value[0] == '1' && value[1] == '\0';
+  }();
+  return requested;
+}
+
+size_t AttachmentBytes(const RenderTarget& target) {
+  const auto color = target.GetColorAttachment(0);
+  const auto& depth = target.GetDepthAttachment();
+  const auto& stencil = target.GetStencilAttachment();
+  const std::array<std::shared_ptr<Texture>, 4> textures = {
+      color.texture, color.resolve_texture, depth ? depth->texture : nullptr,
+      stencil ? stencil->texture : nullptr};
+  size_t bytes = 0;
+  for (size_t i = 0; i < textures.size(); i++) {
+    if (!textures[i] || std::find(textures.begin(), textures.begin() + i,
+                                  textures[i]) != textures.begin() + i) {
+      continue;
+    }
+    const auto& desc = textures[i]->GetTextureDescriptor();
+    // Include the sample count, but count aliased depth/stencil and implicit
+    // resolve views only once. This is a storage estimate, not a driver query.
+    bytes += desc.GetByteSizeOfAllMipLevels() *
+             static_cast<size_t>(desc.sample_count);
+  }
+  return bytes;
+}
+
+size_t MotionRetentionBytes(const Context& context,
+                            std::string_view label,
+                            const RenderTarget& target) {
+  return IsGlassTargetRetentionRequested() &&
+                 (label == "Denial pooled glass layer" ||
+                  label == "Denial pooled glass material") &&
+                 context.GetBackendType() == Context::BackendType::kOpenGLES
+             ? AttachmentBytes(target)
+             : 0;
+}
+
+}  // namespace
 
 RenderTargetCache::RenderTargetCache(std::shared_ptr<Allocator> allocator,
                                      uint32_t keep_alive_frame_count)
@@ -14,25 +75,103 @@ RenderTargetCache::RenderTargetCache(std::shared_ptr<Allocator> allocator,
       keep_alive_frame_count_(keep_alive_frame_count) {}
 
 void RenderTargetCache::Start() {
+  if (frame_depth_++ > 0) {
+    return;
+  }
   cache_disabled_count_ = 0;
+  allow_larger_next_request_ = false;
   for (auto& td : render_target_data_) {
     td.used_this_frame = false;
   }
 }
 
 void RenderTargetCache::End() {
+  if (frame_depth_ > 0 && --frame_depth_ > 0) {
+    return;
+  }
   cache_disabled_count_ = 0;
   std::vector<RenderTargetData> retain;
+  std::vector<RenderTargetData*> motion_idle;
+  int64_t now_us = 0;
+  auto now = [&] {
+    if (now_us == 0) {
+      now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+                   .count();
+    }
+    return now_us;
+  };
 
   for (RenderTargetData& td : render_target_data_) {
     if (td.used_this_frame) {
+      if (td.motion_retained_bytes > 0) {
+        td.motion_last_used_us = now();
+      }
       retain.push_back(td);
     } else if (td.keep_alive_frame_count > 0) {
       td.keep_alive_frame_count--;
       retain.push_back(td);
+    } else if (td.motion_retained_bytes > 0 &&
+               (IsGlassTargetRetentionByBudgetRequested() ||
+                now() - td.motion_last_used_us <= 2500000)) {
+      motion_idle.push_back(&td);
+    }
+  }
+  // A moving clipped layer revisits a small set of padded sizes. Keeping
+  // these GL objects across the return path avoids relying on a driver's
+  // whole-second BO cache expiry. Limit extra retention independently of the
+  // existing active/four-frame cache, and prefer the most recently used sizes.
+  // Budget-only retention also avoids timed destruction after glass leaves
+  // the scene. The same byte cap still evicts old entries when space is needed;
+  // unused glass targets alone do not need a clock read in that mode.
+  std::sort(motion_idle.begin(), motion_idle.end(),
+            [](const auto* a, const auto* b) {
+              return a->motion_last_used_us > b->motion_last_used_us;
+            });
+  constexpr size_t kMotionIdleBudget = 256u * 1024u * 1024u;
+  size_t retained_bytes = 0;
+  for (const auto* td : motion_idle) {
+    if (td->motion_retained_bytes <= kMotionIdleBudget - retained_bytes) {
+      retained_bytes += td->motion_retained_bytes;
+      retain.push_back(*td);
     }
   }
   render_target_data_.swap(retain);
+}
+
+void RenderTargetCache::ReleaseCachedTargets() {
+  render_target_data_.clear();
+}
+
+void RenderTargetCache::AllowLargerTargetForNextRequest() {
+  allow_larger_next_request_ = true;
+}
+
+RenderTargetCache::RenderTargetData* RenderTargetCache::FindReusableTarget(
+    const RenderTargetConfig& config,
+    bool allow_larger) {
+  RenderTargetData* larger = nullptr;
+  for (RenderTargetData& render_target_data : render_target_data_) {
+    if (render_target_data.used_this_frame) {
+      continue;
+    }
+    const RenderTargetConfig& other = render_target_data.config;
+    if (other == config) {
+      return &render_target_data;
+    }
+    if (!allow_larger || other.size.width < config.size.width ||
+        other.size.height < config.size.height ||
+        other.size.Area() > 2 * config.size.Area()) {
+      continue;
+    }
+    RenderTargetConfig resized = other;
+    resized.size = config.size;
+    if (resized == config &&
+        (larger == nullptr || other.size.Area() < larger->config.size.Area())) {
+      larger = &render_target_data;
+    }
+  }
+  return larger;
 }
 
 void RenderTargetCache::DisableCache() {
@@ -65,6 +204,8 @@ RenderTarget RenderTargetCache::CreateOffscreen(
     const std::shared_ptr<Texture>& existing_color_texture,
     const std::shared_ptr<Texture>& existing_depth_stencil_texture,
     std::optional<PixelFormat> target_pixel_format) {
+  const bool allow_larger = std::exchange(allow_larger_next_request_, false) &&
+                            PooledTargetPaddingEnabled();
   if (size.IsEmpty()) {
     return {};
   }
@@ -76,24 +217,26 @@ RenderTarget RenderTargetCache::CreateOffscreen(
       .mip_count = static_cast<size_t>(mip_count),
       .has_msaa = false,
       .has_depth_stencil = stencil_attachment_config.has_value(),
+      .depth_stencil_storage_mode =
+          stencil_attachment_config.has_value()
+              ? stencil_attachment_config->storage_mode
+              : StorageMode::kDeviceTransient,
   };
 
   if (CacheEnabled()) {
-    for (RenderTargetData& render_target_data : render_target_data_) {
-      const RenderTargetConfig other_config = render_target_data.config;
-      if (!render_target_data.used_this_frame && other_config == config) {
-        render_target_data.used_this_frame = true;
-        render_target_data.keep_alive_frame_count = keep_alive_frame_count_;
-        ColorAttachment color0 =
-            render_target_data.render_target.GetColorAttachment(0);
-        std::optional<DepthAttachment> depth =
-            render_target_data.render_target.GetDepthAttachment();
-        std::shared_ptr<Texture> depth_tex = depth ? depth->texture : nullptr;
-        return RenderTargetAllocator::CreateOffscreen(
-            context, size, mip_count, label, color_attachment_config,
-            stencil_attachment_config, color0.texture, depth_tex,
-            target_pixel_format);
-      }
+    if (RenderTargetData* render_target_data =
+            FindReusableTarget(config, allow_larger)) {
+      render_target_data->used_this_frame = true;
+      render_target_data->keep_alive_frame_count = keep_alive_frame_count_;
+      ColorAttachment color0 =
+          render_target_data->render_target.GetColorAttachment(0);
+      std::optional<DepthAttachment> depth =
+          render_target_data->render_target.GetDepthAttachment();
+      std::shared_ptr<Texture> depth_tex = depth ? depth->texture : nullptr;
+      return RenderTargetAllocator::CreateOffscreen(
+          context, render_target_data->config.size, mip_count, label,
+          color_attachment_config, stencil_attachment_config, color0.texture,
+          depth_tex, target_pixel_format);
     }
   }
   RenderTarget created_target = RenderTargetAllocator::CreateOffscreen(
@@ -107,7 +250,9 @@ RenderTarget RenderTargetCache::CreateOffscreen(
         .used_this_frame = true,                            //
         .keep_alive_frame_count = keep_alive_frame_count_,  //
         .config = config,                                   //
-        .render_target = created_target                     //
+        .render_target = created_target,                    //
+        .motion_retained_bytes =
+            MotionRetentionBytes(context, label, created_target),
     });
   }
   return created_target;
@@ -124,6 +269,8 @@ RenderTarget RenderTargetCache::CreateOffscreenMSAA(
     const std::shared_ptr<Texture>& existing_color_resolve_texture,
     const std::shared_ptr<Texture>& existing_depth_stencil_texture,
     std::optional<PixelFormat> target_pixel_format) {
+  const bool allow_larger = std::exchange(allow_larger_next_request_, false) &&
+                            PooledTargetPaddingEnabled();
   if (size.IsEmpty()) {
     return {};
   }
@@ -136,23 +283,25 @@ RenderTarget RenderTargetCache::CreateOffscreenMSAA(
       .mip_count = static_cast<size_t>(mip_count),
       .has_msaa = true,
       .has_depth_stencil = stencil_attachment_config.has_value(),
+      .depth_stencil_storage_mode =
+          stencil_attachment_config.has_value()
+              ? stencil_attachment_config->storage_mode
+              : StorageMode::kDeviceTransient,
   };
   if (CacheEnabled()) {
-    for (RenderTargetData& render_target_data : render_target_data_) {
-      const RenderTargetConfig other_config = render_target_data.config;
-      if (!render_target_data.used_this_frame && other_config == config) {
-        render_target_data.used_this_frame = true;
-        render_target_data.keep_alive_frame_count = keep_alive_frame_count_;
-        ColorAttachment color0 =
-            render_target_data.render_target.GetColorAttachment(0);
-        std::optional<DepthAttachment> depth =
-            render_target_data.render_target.GetDepthAttachment();
-        std::shared_ptr<Texture> depth_tex = depth ? depth->texture : nullptr;
-        return RenderTargetAllocator::CreateOffscreenMSAA(
-            context, size, mip_count, label, color_attachment_config,
-            stencil_attachment_config, color0.texture, color0.resolve_texture,
-            depth_tex, target_pixel_format);
-      }
+    if (RenderTargetData* render_target_data =
+            FindReusableTarget(config, allow_larger)) {
+      render_target_data->used_this_frame = true;
+      render_target_data->keep_alive_frame_count = keep_alive_frame_count_;
+      ColorAttachment color0 =
+          render_target_data->render_target.GetColorAttachment(0);
+      std::optional<DepthAttachment> depth =
+          render_target_data->render_target.GetDepthAttachment();
+      std::shared_ptr<Texture> depth_tex = depth ? depth->texture : nullptr;
+      return RenderTargetAllocator::CreateOffscreenMSAA(
+          context, render_target_data->config.size, mip_count, label,
+          color_attachment_config, stencil_attachment_config, color0.texture,
+          color0.resolve_texture, depth_tex, target_pixel_format);
     }
   }
   RenderTarget created_target = RenderTargetAllocator::CreateOffscreenMSAA(
@@ -167,7 +316,9 @@ RenderTarget RenderTargetCache::CreateOffscreenMSAA(
         .used_this_frame = true,                            //
         .keep_alive_frame_count = keep_alive_frame_count_,  //
         .config = config,                                   //
-        .render_target = created_target                     //
+        .render_target = created_target,                    //
+        .motion_retained_bytes =
+            MotionRetentionBytes(context, label, created_target),
     });
   }
   return created_target;

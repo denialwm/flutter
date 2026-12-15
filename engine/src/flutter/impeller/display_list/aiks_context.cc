@@ -4,6 +4,7 @@
 
 #include "impeller/display_list/aiks_context.h"
 
+#include "impeller/display_list/static_picture_cache.h"
 #include "impeller/typographer/typographer_context.h"
 
 namespace impeller {
@@ -25,6 +26,9 @@ AiksContext::AiksContext(
   if (!content_context_->IsValid()) {
     return;
   }
+  static_picture_cache_ =
+      std::make_unique<StaticPictureCache>(*content_context_);
+  content_context_->SetStaticPictureCache(static_picture_cache_.get());
 
   is_valid_ = true;
 }
@@ -53,6 +57,10 @@ void AiksContext::ClearCachedTextures() const {
   if (content_context_) {
     content_context_->ClearCachedTextures();
   }
+}
+
+StaticPictureCache& AiksContext::GetStaticPictureCache() const {
+  return *static_picture_cache_;
 }
 
 }  // namespace impeller

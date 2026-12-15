@@ -28,6 +28,10 @@ class VsyncWaiter : public std::enable_shared_from_this<VsyncWaiter> {
 
   void AsyncWaitForVsync(const Callback& callback);
 
+  /// Runs on the UI runner after every vsync callback (including mismatched
+  /// vsyncs with no active frame callback).
+  void SetVsyncCompletionCallback(fml::closure callback);
+
  protected:
   // On some backends, the |FireCallback| needs to be made from a static C
   // method.
@@ -63,6 +67,7 @@ class VsyncWaiter : public std::enable_shared_from_this<VsyncWaiter> {
 
   std::mutex callback_mutex_;
   Callback callback_;
+  fml::closure vsync_completion_callback_;
 
   FML_DISALLOW_COPY_AND_ASSIGN(VsyncWaiter);
 };

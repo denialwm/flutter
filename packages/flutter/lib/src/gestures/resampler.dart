@@ -135,6 +135,11 @@ class PointerEventResampler {
     final Duration nextTimeStamp = _next?.timeStamp ?? Duration.zero;
     final Duration lastTimeStamp = _last?.timeStamp ?? Duration.zero;
 
+    // Never extrapolate backwards before `_last`.
+    if (_last != null && sampleTime <= lastTimeStamp) {
+      return _last!.position;
+    }
+
     // Resample if `next` time stamp is past `sampleTime`.
     if (nextTimeStamp > sampleTime && nextTimeStamp > lastTimeStamp) {
       final double interval = (nextTimeStamp - lastTimeStamp).inMicroseconds.toDouble();

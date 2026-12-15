@@ -47,6 +47,18 @@ class TextureGLES final : public Texture,
       GLuint fbo);
 
   //----------------------------------------------------------------------------
+  /// @brief      Wrap an external framebuffer and its borrowed color texture.
+  ///
+  ///             Rendering continues to use the caller-owned framebuffer,
+  ///             while shader reads bind the caller-owned texture directly.
+  ///             Neither GL object is deleted by Impeller.
+  static std::shared_ptr<TextureGLES> WrapFBOTexture(
+      std::shared_ptr<ReactorGLES> reactor,
+      TextureDescriptor desc,
+      GLuint fbo,
+      GLuint texture);
+
+  //----------------------------------------------------------------------------
   /// @brief      Create a texture by wrapping an external OpenGL texture
   ///             handle. Ownership of the texture handle is assumed by the
   ///             reactor.
@@ -81,6 +93,8 @@ class TextureGLES final : public Texture,
               TextureDescriptor desc,
               bool threadsafe = false);
 
+  ~TextureGLES() override;
+
   // |Texture|
   bool IsValid() const override;
 
@@ -103,6 +117,14 @@ class TextureGLES final : public Texture,
   Type GetType() const;
 
   bool IsWrapped() const;
+
+  /// @brief Store this texture bottom-up, as a borrowed texture-backed FBO is:
+  ///        render passes into it skip the offscreen vertex-stage flip, so
+  ///        they rasterize exactly as passes into such an FBO do, and
+  ///        sampling flips it back. Call before the texture is first rendered.
+  void SetStoredBottomUp();
+
+  bool IsStoredBottomUp() const;
 
   /// @brief Reset the internal texture state so that the reactor will not free
   ///        the associated handle.
@@ -164,12 +186,21 @@ class TextureGLES final : public Texture,
   /// Retrieve the cached FBO object, or a dead handle if there is no object.
   const HandleGLES& GetCachedFBO() const;
 
-  /// Records the subresource the cached FBO is currently bound to.
-  void SetCachedFBOSubresource(uint32_t mip_level, uint32_t slice);
+  /// Records what the cached FBO is currently bound to: this texture's
+  /// `(mip_level, slice)` and the pass's depth and stencil textures, if any.
+  void SetCachedFBOAttachments(uint32_t mip_level,
+                               uint32_t slice,
+                               const TextureGLES* depth,
+                               const TextureGLES* stencil);
 
-  /// Whether the cached FBO is currently bound to `(mip_level, slice)`. When
-  /// false, the FBO must be re-attached before use.
-  bool CachedFBOMatchesSubresource(uint32_t mip_level, uint32_t slice) const;
+  /// Whether the cached FBO is currently bound to `(mip_level, slice)` with
+  /// these depth and stencil textures. When false, the FBO must be
+  /// re-attached before use. A color texture can outlive the depth/stencil
+  /// it was first rendered with, so those are part of the match.
+  bool CachedFBOMatchesAttachments(uint32_t mip_level,
+                                   uint32_t slice,
+                                   const TextureGLES* depth,
+                                   const TextureGLES* stencil) const;
 
   // Visible for testing.
   std::optional<HandleGLES> GetSyncFence() const;
@@ -197,11 +228,19 @@ class TextureGLES final : public Texture,
   static constexpr size_t kMaxTrackedMipLevels = 16;
   std::array<std::bitset<kMaxTrackedMipLevels>, 6> slice_mip_initialized_ = {};
   const bool is_wrapped_;
+  const bool is_texture_backed_fbo_;
+  bool stored_bottom_up_ = false;
   const std::optional<GLuint> wrapped_fbo_;
   UniqueHandleGLES cached_fbo_;
   uint32_t cached_fbo_mip_level_ = 0;
   uint32_t cached_fbo_slice_ = 0;
+  // Handle names are never reused, so a depth/stencil texture allocated after
+  // the attached one was released never matches it.
+  std::optional<UniqueID> cached_fbo_depth_;
+  std::optional<UniqueID> cached_fbo_stencil_;
   bool is_valid_ = false;
+
+  static std::optional<UniqueID> AttachmentName(const TextureGLES* texture);
 
   TextureGLES(std::shared_ptr<ReactorGLES> reactor,
               TextureDescriptor desc,
@@ -226,6 +265,9 @@ class TextureGLES final : public Texture,
 
   // |Texture|
   ISize GetSize() const override;
+
+  // |Texture|
+  Scalar GetYCoordScale() const override;
 
   void InitializeContentsIfNecessary();
 

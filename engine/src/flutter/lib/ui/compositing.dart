@@ -147,6 +147,16 @@ class TransformEngineLayer extends _EngineLayerWrapper {
   TransformEngineLayer._(super.nativeLayer) : super._();
 }
 
+/// An opaque handle to an output-relative transform engine layer.
+///
+/// Instances of this class are created by
+/// [SceneBuilder.pushOutputRelativeTransform].
+///
+/// {@macro dart.ui.sceneBuilder.oldLayerCompatibility}
+class OutputRelativeTransformEngineLayer extends _EngineLayerWrapper {
+  OutputRelativeTransformEngineLayer._(super.nativeLayer) : super._();
+}
+
 /// An opaque handle to an offset engine layer.
 ///
 /// Instances of this class are created by [SceneBuilder.pushOffset].
@@ -228,6 +238,18 @@ class BackdropFilterEngineLayer extends _EngineLayerWrapper {
   BackdropFilterEngineLayer._(super.nativeLayer) : super._();
 }
 
+/// A retained Denial window material and its direct or composed input.
+class WindowSurfaceEngineLayer extends _EngineLayerWrapper {
+  WindowSurfaceEngineLayer._(super.nativeLayer) : super._();
+}
+
+/// A retained Denial glass material over a precomputed frost.
+///
+/// Instances of this class are created by [SceneBuilder.pushFrozenGlass].
+class FrozenGlassEngineLayer extends _EngineLayerWrapper {
+  FrozenGlassEngineLayer._(super.nativeLayer) : super._();
+}
+
 /// An opaque handle to a shader mask engine layer.
 ///
 /// Instances of this class are created by [SceneBuilder.pushShaderMask].
@@ -290,6 +312,23 @@ abstract class SceneBuilder {
   ///
   /// See [pop] for details about the operation stack.
   TransformEngineLayer pushTransform(Float64List matrix4, {TransformEngineLayer? oldLayer});
+
+  /// Pushes a translation resolved as a fraction of the active render output.
+  ///
+  /// The fallback width and height are used when the scene is not being
+  /// rasterized through a per-output embedder traversal, including snapshots
+  /// and ordinary Flutter views.
+  ///
+  /// {@macro dart.ui.sceneBuilder.oldLayer}
+  ///
+  /// {@macro dart.ui.sceneBuilder.oldLayerVsRetained}
+  OutputRelativeTransformEngineLayer pushOutputRelativeTransform(
+    double offsetFactorX,
+    double offsetFactorY,
+    double fallbackWidth,
+    double fallbackHeight, {
+    OutputRelativeTransformEngineLayer? oldLayer,
+  });
 
   /// Pushes an offset operation onto the operation stack.
   ///
@@ -442,6 +481,55 @@ abstract class SceneBuilder {
     BlendMode blendMode = BlendMode.srcOver,
     BackdropFilterEngineLayer? oldLayer,
     int? backdropId,
+  });
+
+  /// Pushes a window rendered by Denial's dedicated Impeller GLES shader.
+  ///
+  /// A non-negative [textureId] supplies a direct imported client texture;
+  /// leave it at -1 to compose child layers into an input texture. Both input
+  /// contracts use the window shader for the final rounded coverage, frame,
+  /// client transparency and optional cached blur/glass [backdrop] material.
+  /// [frameColor] is the already-composited frame/border color. The interval
+  /// between [bounds] and [contentBounds] defines the frame thickness.
+  /// [textureTransform] maps [textureBounds] into the window's coordinate
+  /// space; it supports Wayland rotations/reflections as well as scaling.
+  /// [materialBounds] limits the [backdrop] material to a part of
+  /// [contentBounds], such as a popup's window geometry inside its
+  /// client-drawn shadow; the client composites over the unfiltered scene
+  /// outside it, and the material is only evaluated inside it.
+  WindowSurfaceEngineLayer pushWindowSurface(
+    Rect bounds, {
+    required Rect contentBounds,
+    Rect? materialBounds,
+    double radius = 0,
+    Color frameColor = const Color(0x00000000),
+    ImageFilter? backdrop,
+    int textureId = -1,
+    Rect textureBounds = Rect.zero,
+    Float64List? textureTransform,
+    double textureOpacity = 1,
+    FilterQuality filterQuality = FilterQuality.none,
+    WindowSurfaceEngineLayer? oldLayer,
+  });
+
+  /// Pushes Denial glass over a frost made once for a whole scene.
+  ///
+  /// [glass] is an [ImageFilter.glass]: its shape and its material, which
+  /// refracts and lights [frost] instead of a blur of the scene below. [frost]
+  /// covers [frostRect], in this layer's coordinates. [overlay], straight
+  /// color, is drawn over the material within its shape, and [opacity] fades
+  /// the material (not the overlay).
+  ///
+  /// A compositor that draws the material itself (Denial's scene composer)
+  /// draws it from these. Otherwise the children draw it, and they should
+  /// draw the same: they are painted only when the compositor does not.
+  FrozenGlassEngineLayer pushFrozenGlass({
+    required ImageFilter glass,
+    required Image frost,
+    required Rect frostRect,
+    Color overlay = const Color(0x00000000),
+    double opacity = 1,
+    FrozenGlassEngineLayer? oldLayer,
   });
 
   /// Pushes a shader mask operation onto the operation stack.
@@ -670,6 +758,45 @@ base class _NativeSceneBuilder extends NativeFieldWrapperClass1 implements Scene
   external void _pushTransform(EngineLayer layer, Float64List matrix4, EngineLayer? oldLayer);
 
   @override
+  OutputRelativeTransformEngineLayer pushOutputRelativeTransform(
+    double offsetFactorX,
+    double offsetFactorY,
+    double fallbackWidth,
+    double fallbackHeight, {
+    OutputRelativeTransformEngineLayer? oldLayer,
+  }) {
+    assert(offsetFactorX.isFinite);
+    assert(offsetFactorY.isFinite);
+    assert(fallbackWidth.isFinite && fallbackWidth > 0.0);
+    assert(fallbackHeight.isFinite && fallbackHeight > 0.0);
+    assert(_debugCheckCanBeUsedAsOldLayer(oldLayer, 'pushOutputRelativeTransform'));
+    final EngineLayer engineLayer = _NativeEngineLayer._();
+    _pushOutputRelativeTransform(
+      engineLayer,
+      offsetFactorX,
+      offsetFactorY,
+      fallbackWidth,
+      fallbackHeight,
+      oldLayer?._nativeLayer,
+    );
+    final layer = OutputRelativeTransformEngineLayer._(engineLayer);
+    assert(_debugPushLayer(layer));
+    return layer;
+  }
+
+  @Native<Void Function(Pointer<Void>, Handle, Double, Double, Double, Double, Handle)>(
+    symbol: 'SceneBuilder::pushOutputRelativeTransform',
+  )
+  external void _pushOutputRelativeTransform(
+    EngineLayer layer,
+    double offsetFactorX,
+    double offsetFactorY,
+    double fallbackWidth,
+    double fallbackHeight,
+    EngineLayer? oldLayer,
+  );
+
+  @override
   OffsetEngineLayer pushOffset(double dx, double dy, {OffsetEngineLayer? oldLayer}) {
     assert(_debugCheckCanBeUsedAsOldLayer(oldLayer, 'pushOffset'));
     final EngineLayer engineLayer = _NativeEngineLayer._();
@@ -864,6 +991,132 @@ base class _NativeSceneBuilder extends NativeFieldWrapperClass1 implements Scene
     _ImageFilter filter,
     double dx,
     double dy,
+    EngineLayer? oldLayer,
+  );
+
+  @override
+  WindowSurfaceEngineLayer pushWindowSurface(
+    Rect bounds, {
+    required Rect contentBounds,
+    Rect? materialBounds,
+    double radius = 0,
+    Color frameColor = const Color(0x00000000),
+    ImageFilter? backdrop,
+    int textureId = -1,
+    Rect textureBounds = Rect.zero,
+    Float64List? textureTransform,
+    double textureOpacity = 1,
+    FilterQuality filterQuality = FilterQuality.none,
+    WindowSurfaceEngineLayer? oldLayer,
+  }) {
+    assert(bounds.isFinite && contentBounds.isFinite && radius.isFinite && radius >= 0);
+    assert(materialBounds == null || materialBounds.isFinite);
+    assert(textureOpacity >= 0 && textureOpacity <= 1);
+    assert(textureTransform == null || textureTransform.length == 16);
+    assert(_debugCheckCanBeUsedAsOldLayer(oldLayer, 'pushWindowSurface'));
+    final geometry = Float64List(34);
+    geometry.setRange(0, 14, <double>[
+      bounds.left,
+      bounds.top,
+      bounds.right,
+      bounds.bottom,
+      contentBounds.left,
+      contentBounds.top,
+      contentBounds.right,
+      contentBounds.bottom,
+      radius,
+      textureBounds.left,
+      textureBounds.top,
+      textureBounds.right,
+      textureBounds.bottom,
+      textureOpacity,
+    ]);
+    if (textureTransform != null) {
+      geometry.setRange(14, 30, textureTransform);
+    } else {
+      geometry[14] = geometry[19] = geometry[24] = geometry[29] = 1;
+    }
+    final Rect material = materialBounds ?? contentBounds;
+    geometry.setRange(30, 34, <double>[
+      material.left,
+      material.top,
+      material.right,
+      material.bottom,
+    ]);
+    final EngineLayer engineLayer = _NativeEngineLayer._();
+    _pushWindowSurface(
+      engineLayer,
+      geometry,
+      backdrop?._toNativeImageFilter(),
+      textureId,
+      frameColor.toARGB32(),
+      filterQuality.index,
+      oldLayer?._nativeLayer,
+    );
+    final layer = WindowSurfaceEngineLayer._(engineLayer);
+    assert(_debugPushLayer(layer));
+    return layer;
+  }
+
+  @override
+  FrozenGlassEngineLayer pushFrozenGlass({
+    required ImageFilter glass,
+    required Image frost,
+    required Rect frostRect,
+    Color overlay = const Color(0x00000000),
+    double opacity = 1,
+    FrozenGlassEngineLayer? oldLayer,
+  }) {
+    assert(glass is _GlassImageFilter, 'pushFrozenGlass takes ImageFilter.glass');
+    assert(frostRect.isFinite && !frostRect.isEmpty);
+    assert(opacity >= 0 && opacity <= 1);
+    assert(!frost.debugDisposed);
+    assert(_debugCheckCanBeUsedAsOldLayer(oldLayer, 'pushFrozenGlass'));
+    final Float64List geometry = Float64List(9);
+    geometry[0] = frostRect.left;
+    geometry[1] = frostRect.top;
+    geometry[2] = frostRect.right;
+    geometry[3] = frostRect.bottom;
+    geometry[4] = opacity;
+    // Premultiplied.
+    geometry[5] = overlay.r * overlay.a;
+    geometry[6] = overlay.g * overlay.a;
+    geometry[7] = overlay.b * overlay.a;
+    geometry[8] = overlay.a;
+    final EngineLayer engineLayer = _NativeEngineLayer._();
+    _pushFrozenGlass(
+      engineLayer,
+      geometry,
+      glass._toNativeImageFilter(),
+      frost._image,
+      oldLayer?._nativeLayer,
+    );
+    final layer = FrozenGlassEngineLayer._(engineLayer);
+    assert(_debugPushLayer(layer));
+    return layer;
+  }
+
+  @Native<Void Function(Pointer<Void>, Handle, Handle, Handle, Handle, Handle)>(
+    symbol: 'SceneBuilder::pushFrozenGlass',
+  )
+  external void _pushFrozenGlass(
+    EngineLayer layer,
+    Float64List geometry,
+    _ImageFilter glass,
+    _Image frost,
+    EngineLayer? oldLayer,
+  );
+
+  @Native<Void Function(Pointer<Void>, Handle, Handle, Handle, Int64, Int64, Int32, Handle)>(
+    symbol: 'SceneBuilder::pushWindowSurface',
+  )
+  external void _pushWindowSurface(
+    EngineLayer layer,
+    Float64List geometry,
+    _ImageFilter? backdrop,
+    int textureId,
+    int frameColor,
+    int sampling,
     EngineLayer? oldLayer,
   );
 

@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <atomic>
+#include <cstring>
 #include <future>
 #include "fml/task_runner.h"
 #include "impeller/core/runtime_types.h"
@@ -612,8 +614,8 @@ Shell::~Shell() {
 
   vm_->GetServiceProtocol()->RemoveHandler(this);
 
-  fml::AutoResetWaitableEvent platiso_latch, ui_latch, gpu_latch,
-      platform_latch, io_latch;
+  fml::AutoResetWaitableEvent platiso_latch, image_decoder_latch, ui_latch,
+      gpu_latch, platform_latch, io_latch;
 
   fml::TaskRunner::RunNowOrPostTask(
       task_runners_.GetPlatformTaskRunner(),
@@ -622,6 +624,22 @@ Shell::~Shell() {
         platiso_latch.Signal();
       }));
   platiso_latch.Wait();
+
+  // Image decoding finishes with a texture upload on the IO runner and a
+  // result callback on the UI runner. Drain that pipeline before tearing down
+  // either runner's resources. Otherwise a late upload can outlive the
+  // resource context and strand its GL texture in the embedder share group.
+  // A merged platform/UI runner cannot be synchronously waited here because
+  // the shell destructor itself is running on that thread.
+  if (!task_runners_.GetUITaskRunner()->RunsTasksOnCurrentThread()) {
+    fml::TaskRunner::RunNowOrPostTask(
+        task_runners_.GetUITaskRunner(),
+        fml::MakeCopyable([this, &image_decoder_latch]() mutable {
+          engine_->DrainPendingImageTasks(
+              [&image_decoder_latch]() { image_decoder_latch.Signal(); });
+        }));
+    image_decoder_latch.Wait();
+  }
 
   fml::TaskRunner::RunNowOrPostTask(
       task_runners_.GetUITaskRunner(),
@@ -1185,10 +1203,19 @@ void Shell::OnPlatformViewSetViewportMetrics(int64_t view_id,
   }
 }
 
+static bool IsHiddenLifecycleMessage(const PlatformMessage& message) {
+  static constexpr std::string_view kHidden = "AppLifecycleState.hidden";
+  const fml::MallocMapping& data = message.data();
+  return message.channel() == "flutter/lifecycle" &&
+         data.GetSize() == kHidden.size() &&
+         memcmp(data.GetMapping(), kHidden.data(), kHidden.size()) == 0;
+}
+
 // |PlatformView::Delegate|
 void Shell::OnPlatformViewDispatchPlatformMessage(
     std::unique_ptr<PlatformMessage> message) {
   FML_DCHECK(is_set_up_);
+  const bool hidden = IsHiddenLifecycleMessage(*message);
 #if FLUTTER_RUNTIME_MODE == FLUTTER_RUNTIME_MODE_DEBUG
   if (!task_runners_.GetPlatformTaskRunner()->RunsTasksOnCurrentThread()) {
     std::scoped_lock lock(misbehaving_message_channels_mutex_);
@@ -1218,6 +1245,21 @@ void Shell::OnPlatformViewDispatchPlatformMessage(
               engine->DispatchPlatformMessage(std::move(message));
             }
           }));
+
+  if (hidden) {
+    // A hidden application draws no frames, so the targets its last frame
+    // drew into would stay until it is shown again. Through the UI thread,
+    // so that a frame it has already built is drawn first.
+    task_runners_.GetUITaskRunner()->PostTask(
+        [raster_task_runner = task_runners_.GetRasterTaskRunner(),
+         rasterizer = rasterizer_->GetWeakPtr()]() {
+          raster_task_runner->PostTask([rasterizer]() {
+            if (rasterizer) {
+              rasterizer->ReleaseCachedRenderTargets();
+            }
+          });
+        });
+  }
 }
 
 // |PlatformView::Delegate|
@@ -1342,37 +1384,185 @@ void Shell::OnPlatformViewUnregisterTexture(int64_t texture_id) {
 
 // |PlatformView::Delegate|
 void Shell::OnPlatformViewMarkTextureFrameAvailable(int64_t texture_id) {
+  ScheduleFrameForExternalTextures({texture_id});
+}
+
+void Shell::RequestFrameForExternalTextures() {
   FML_DCHECK(is_set_up_);
   FML_DCHECK(task_runners_.GetPlatformTaskRunner()->RunsTasksOnCurrentThread());
 
-  // Tell the rasterizer that one of its textures has a new frame available.
-  task_runners_.GetRasterTaskRunner()->PostTask(
-      [rasterizer = rasterizer_->GetWeakPtr(), texture_id]() {
-        if (!rasterizer) {
-          return;
-        }
-        auto registry = rasterizer->GetTextureRegistry();
-
-        if (!registry) {
-          return;
-        }
-
-        auto texture = registry->GetTexture(texture_id);
-
-        if (!texture) {
-          return;
-        }
-
-        texture->MarkNewFrameAvailable();
-      });
-
-  // Schedule a new frame without having to rebuild the layer tree.
   fml::TaskRunner::RunNowOrPostTask(task_runners_.GetUITaskRunner(),
                                     [engine = engine_->GetWeakPtr()]() {
                                       if (engine) {
                                         engine->ScheduleFrame(false);
                                       }
                                     });
+}
+
+void Shell::ScheduleFrameForExternalTextures(
+    std::vector<int64_t> texture_identifiers) {
+  FML_DCHECK(is_set_up_);
+  FML_DCHECK(task_runners_.GetPlatformTaskRunner()->RunsTasksOnCurrentThread());
+  FML_DCHECK(!texture_identifiers.empty());
+
+  // Publish the complete transaction to the raster runner in one ordered task.
+  task_runners_.GetRasterTaskRunner()->PostTask(
+      [rasterizer = rasterizer_->GetWeakPtr(),
+       texture_identifiers = std::move(texture_identifiers)]() {
+        if (!rasterizer) {
+          return;
+        }
+        for (int64_t texture_id : texture_identifiers) {
+          rasterizer->MarkTextureFrameAvailable(texture_id);
+        }
+      });
+
+  // Request exactly one raster transaction. Animator coalescing preserves a
+  // framework-requested layer-tree rebuild if one is already pending.
+  RequestFrameForExternalTextures();
+}
+
+void Shell::SetTextureFrameDamage(
+    std::vector<std::pair<int64_t, std::vector<DlRect>>> damage) {
+  FML_DCHECK(is_set_up_);
+  FML_DCHECK(task_runners_.GetPlatformTaskRunner()->RunsTasksOnCurrentThread());
+  task_runners_.GetRasterTaskRunner()->PostTask(
+      [rasterizer = rasterizer_->GetWeakPtr(),
+       damage = std::move(damage)]() mutable {
+        if (!rasterizer) {
+          return;
+        }
+        for (auto& [texture_id, rects] : damage) {
+          rasterizer->SetTextureFrameDamage(texture_id, std::move(rects));
+        }
+      });
+}
+
+void Shell::RenderOutputs(std::vector<int64_t> render_view_ids,
+                          std::vector<int64_t> texture_identifiers,
+                          bool rebuild_scene,
+                          uint64_t frame_start_time_nanos,
+                          uint64_t frame_target_time_nanos,
+                          fml::closure on_begin,
+                          fml::closure on_complete) {
+  FML_DCHECK(is_set_up_);
+  FML_DCHECK(task_runners_.GetPlatformTaskRunner()->RunsTasksOnCurrentThread());
+  FML_DCHECK(!render_view_ids.empty());
+
+  if (rebuild_scene && !on_complete) {
+    task_runners_.GetRasterTaskRunner()->PostTask(
+        [rasterizer = rasterizer_->GetWeakPtr(),
+         render_view_ids = std::move(render_view_ids),
+         texture_identifiers = std::move(texture_identifiers)]() mutable {
+          if (rasterizer) {
+            rasterizer->PrepareDenialRenderOutputs(
+                std::move(render_view_ids), std::move(texture_identifiers));
+          }
+        });
+    return;
+  }
+
+  auto transaction = std::make_shared<DenialRenderTransaction>();
+  transaction->render_view_ids = std::move(render_view_ids);
+  transaction->texture_identifiers = std::move(texture_identifiers);
+  transaction->on_begin = std::move(on_begin);
+  transaction->on_complete = std::move(on_complete);
+
+  auto draw_retained = [runner = task_runners_.GetRasterTaskRunner(),
+                        rasterizer = rasterizer_->GetWeakPtr(),
+                        frame_start_time_nanos, frame_target_time_nanos](
+                           std::shared_ptr<DenialRenderTransaction> work) {
+    runner->PostTask([rasterizer, work = std::move(work),
+                      frame_start_time_nanos, frame_target_time_nanos]() {
+      if (!rasterizer) {
+        return;
+      }
+      if (work->on_begin) {
+        work->on_begin();
+      }
+      auto recorder = std::make_unique<FrameTimingsRecorder>();
+      recorder->RecordVsync(
+          fml::TimePoint::FromEpochDelta(
+              fml::TimeDelta::FromNanoseconds(frame_start_time_nanos)),
+          fml::TimePoint::FromEpochDelta(
+              fml::TimeDelta::FromNanoseconds(frame_target_time_nanos)));
+      const auto now = fml::TimePoint::Now();
+      recorder->RecordBuildStart(now);
+      recorder->RecordBuildEnd(now);
+      rasterizer->DrawDenialRenderOutputs(std::move(work->render_view_ids),
+                                          std::move(work->texture_identifiers),
+                                          std::move(recorder));
+    });
+  };
+  if (!rebuild_scene) {
+    // A scene still being built is the latest one: wait for it rather than
+    // drawing the scene before it.
+    if (auto join = denial_open_join_.lock()) {
+      std::scoped_lock lock(join->mutex);
+      if (!join->sealed) {
+        join->requests.push_back(std::move(transaction));
+        return;
+      }
+    }
+    draw_retained(std::move(transaction));
+    return;
+  }
+
+  // A hover-only vsync or a framework frame with no new layer tree can
+  // finish without ever reaching raster. Keep its texture work and output
+  // reservation together until the retained scene has actually been drawn,
+  // and draw the requests that joined it from the retained scene too.
+  auto join = std::make_shared<DenialRenderJoin>();
+  transaction->join = join;
+  denial_open_join_ = join;
+  // Take the callbacks out with std::exchange: moving a small std::function
+  // can leave the source holding a copy, and completion must run once.
+  fml::closure begin = std::exchange(transaction->on_begin, nullptr);
+  fml::closure complete = std::exchange(transaction->on_complete, nullptr);
+  std::shared_ptr<DenialRenderTransaction> texture_work;
+  if (!transaction->texture_identifiers.empty()) {
+    texture_work = std::make_shared<DenialRenderTransaction>();
+    texture_work->render_view_ids = transaction->render_view_ids;
+    texture_work->texture_identifiers = transaction->texture_identifiers;
+    texture_work->on_begin = std::exchange(begin, nullptr);
+    texture_work->on_complete = std::exchange(complete, nullptr);
+  }
+  auto began = std::make_shared<std::atomic_bool>(false);
+  transaction->on_begin = [began, texture_work, on_begin = std::move(begin)] {
+    began->store(true);
+    if (texture_work && texture_work->on_begin) {
+      texture_work->on_begin();
+    } else if (on_begin) {
+      on_begin();
+    }
+  };
+  transaction->on_complete = [began, texture_work, join, draw_retained,
+                              on_complete = std::move(complete)] {
+    std::vector<std::shared_ptr<DenialRenderTransaction>> joined;
+    {
+      std::scoped_lock lock(join->mutex);
+      join->sealed = true;
+      joined.swap(join->requests);
+    }
+    if (!began->load()) {
+      if (texture_work) {
+        draw_retained(texture_work);
+      }
+      for (auto& request : joined) {
+        draw_retained(std::move(request));
+      }
+    }
+    if (on_complete) {
+      on_complete();
+    }
+  };
+  task_runners_.GetUITaskRunner()->PostTask(
+      [engine = engine_->GetWeakPtr(),
+       transaction = std::move(transaction)]() mutable {
+        if (engine) {
+          engine->SetDenialRenderTransaction(std::move(transaction));
+        }
+      });
 }
 
 // |PlatformView::Delegate|

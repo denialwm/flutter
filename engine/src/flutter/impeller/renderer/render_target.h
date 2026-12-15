@@ -23,15 +23,18 @@ struct RenderTargetConfig {
   size_t mip_count = 0;
   bool has_msaa = false;
   bool has_depth_stencil = false;
+  StorageMode depth_stencil_storage_mode = StorageMode::kDeviceTransient;
 
   constexpr bool operator==(const RenderTargetConfig& o) const {
     return size == o.size && mip_count == o.mip_count &&
-           has_msaa == o.has_msaa && has_depth_stencil == o.has_depth_stencil;
+           has_msaa == o.has_msaa && has_depth_stencil == o.has_depth_stencil &&
+           depth_stencil_storage_mode == o.depth_stencil_storage_mode;
   }
 
   constexpr size_t Hash() const {
     return fml::HashCombine(size.width, size.height, mip_count, has_msaa,
-                            has_depth_stencil);
+                            has_depth_stencil,
+                            static_cast<uint8_t>(depth_stencil_storage_mode));
   }
 };
 
@@ -144,6 +147,19 @@ class RenderTarget final {
   std::map<size_t, ColorAttachment> colors_;
 };
 
+/// @brief Rounds an offscreen size up to a coarse allocation size.
+///
+///        A target whose exact size follows a moving clip, such as a panel
+///        sliding past a screen edge or a reveal that grows every frame,
+///        would otherwise request a new size on almost every frame and never
+///        hit the render target cache. Its callers must keep using the exact
+///        size for coverage, sampling and composition. Nothing reads the
+///        padding. `DENIA_EXACT_TARGET_SIZES=1` disables the rounding.
+ISize RoundUpPooledTargetSize(ISize size, ISize maximum);
+
+/// @brief Whether pooled targets may be padded or reused at a larger size.
+bool PooledTargetPaddingEnabled();
+
 /// @brief a wrapper around the impeller [Allocator] instance that can be used
 ///        to provide caching of allocated render target textures.
 class RenderTargetAllocator {
@@ -179,6 +195,12 @@ class RenderTargetAllocator {
       const std::shared_ptr<Texture>& existing_depth_stencil_texture = nullptr,
       std::optional<PixelFormat> target_pixel_format = std::nullopt);
 
+  /// @brief Lets the next `CreateOffscreen` or `CreateOffscreenMSAA` call
+  ///        return an unused cached target that is somewhat larger than
+  ///        requested. Its caller must read, sample and composite only the
+  ///        region it requested. The permission expires with that call.
+  virtual void AllowLargerTargetForNextRequest() {}
+
   /// @brief Disable any caching until the next call to `EnabledCache`.
   virtual void DisableCache() {}
 
@@ -198,6 +220,12 @@ class RenderTargetAllocator {
 
   /// @brief Drop all cached render target textures immediately.
   virtual void Clear() {}
+
+  /// @brief Release every target kept for a later frame to reuse.
+  ///
+  ///        End() keeps what the frame used until the next frame ends. Call
+  ///        this when no next frame is expected, between frames.
+  virtual void ReleaseCachedTargets();
 
  private:
   std::shared_ptr<Allocator> allocator_;

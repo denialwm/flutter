@@ -553,12 +553,22 @@ void DisplayListStreamDispatcher::setMaskFilter(const DlMaskFilter* filter) {
 }
 void DisplayListStreamDispatcher::out(const DlImageFilter& filter) {
   switch (filter.type()) {
+    case DlImageFilterType::kWindowSurface:
+      os_ << "DlWindowSurfaceFilter";
+      break;
     case DlImageFilterType::kBlur: {
       const DlBlurImageFilter* blur = filter.asBlur();
       FML_DCHECK(blur);
       os_ << "DlBlurImageFilter(" << blur->sigma_x() << ", "
                                   << blur->sigma_y() << ", "
                                   << blur->tile_mode() << ")";
+      break;
+    }
+    case DlImageFilterType::kGlass: {
+      const DlGlassImageFilter* glass = filter.asGlass();
+      FML_DCHECK(glass);
+      os_ << "DlGlassImageFilter(" << glass->sigma_x() << ", "
+          << glass->sigma_y() << ", " << glass->shape() << ")";
       break;
     }
     case DlImageFilterType::kDilate: {
