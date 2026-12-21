@@ -32,6 +32,8 @@ class PipelineLibraryVK final
 
   void DidAcquireSurfaceFrame();
 
+  void PersistPipelineCacheToDiskSynchronously();
+
   const std::shared_ptr<PipelineCacheVK>& GetPSOCache() const;
 
   const std::shared_ptr<fml::ConcurrentTaskRunner>& GetWorkerTaskRunner() const;
@@ -48,14 +50,15 @@ class PipelineLibraryVK final
   std::atomic_size_t frames_acquired_ = 0u;
   PipelineKey pipeline_key_ IPLR_GUARDED_BY(pipelines_mutex_) = 1;
   bool is_valid_ = false;
-  bool cache_dirty_ = false;
+  std::atomic<bool> cache_dirty_{false};
   std::shared_ptr<PipelineCompileQueueVulkan> compile_queue_;
 
   PipelineLibraryVK(
       const std::shared_ptr<DeviceHolderVK>& device_holder,
       std::shared_ptr<const Capabilities> caps,
       fml::UniqueFD cache_directory,
-      std::shared_ptr<fml::ConcurrentTaskRunner> worker_task_runner);
+      std::shared_ptr<fml::ConcurrentTaskRunner> worker_task_runner,
+      bool cache_read_only = false);
 
   // |PipelineLibrary|
   bool IsValid() const override;

@@ -422,10 +422,11 @@ void ContextVK::Setup(DeviceSelection selection) {
       ChooseThreadCountForWorkers(std::thread::hardware_concurrency()));
 
   auto pipeline_library = std::shared_ptr<PipelineLibraryVK>(
-      new PipelineLibraryVK(device_holder,                         //
-                            caps,                                  //
-                            std::move(settings.cache_directory),   //
-                            raster_message_loop_->GetTaskRunner()  //
+      new PipelineLibraryVK(device_holder,                          //
+                            caps,                                   //
+                            std::move(settings.cache_directory),    //
+                            raster_message_loop_->GetTaskRunner(),  //
+                            settings.cache_read_only                //
                             ));
 
   if (!pipeline_library->IsValid()) {

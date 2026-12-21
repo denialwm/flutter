@@ -4,6 +4,7 @@
 
 #include <vulkan/vulkan.h>
 
+#include "flutter/fml/file.h"
 #include "flutter/shell/gpu/gpu_surface_vulkan_delegate.h"
 #include "flutter/shell/gpu/gpu_surface_vulkan_impeller.h"
 #include "flutter/testing/test_vulkan_context.h"
@@ -13,6 +14,8 @@
 #include "impeller/entity/vk/framebuffer_blend_shaders_vk.h"
 #include "impeller/entity/vk/modern_shaders_vk.h"
 #include "impeller/renderer/backend/vulkan/context_vk.h"
+#include "impeller/renderer/pipeline_descriptor.h"
+#include "impeller/renderer/vertex_descriptor.h"
 
 namespace flutter {
 namespace testing {
@@ -167,6 +170,59 @@ TEST(GPUSurfaceVulkanImpeller, RecreatesTransientsWhenFrameSizeChanges) {
   ASSERT_NE(frame, nullptr);
   EXPECT_NE(surface->transients_, transients);
   EXPECT_EQ(surface->transients_size_, impeller::ISize(200, 100));
+}
+
+class DenialCarrierTestDelegate : public TestGPUSurfaceVulkanDelegate {
+ public:
+  bool DenialCarriesFrames() const override { return true; }
+
+  bool DenialBeginFrame() override {
+    ++begin_count_;
+    return true;
+  }
+
+  bool DenialPresent(const std::optional<DlRegion>& frame_damage,
+                     const std::optional<DlRegion>& buffer_damage) override {
+    ++denial_present_count_;
+    return true;
+  }
+
+  int begin_count() const { return begin_count_; }
+  int denial_present_count() const { return denial_present_count_; }
+
+ private:
+  int begin_count_ = 0;
+  int denial_present_count_ = 0;
+};
+
+TEST(GPUSurfaceVulkanImpeller, DenialCarriesFramesPersistsPipelineCache) {
+  fml::ScopedTemporaryDirectory temp_dir;
+  {
+    impeller::ContextVK::Settings context_settings;
+    context_settings.proc_address_callback = vkGetInstanceProcAddr;
+    context_settings.shader_libraries_data = ShaderLibraryMappings();
+    context_settings.cache_directory = fml::OpenDirectory(
+        temp_dir.path().c_str(), false, fml::FilePermission::kReadWrite);
+    auto context = impeller::ContextVK::Create(std::move(context_settings));
+    ASSERT_TRUE(context && context->IsValid());
+
+    DenialCarrierTestDelegate delegate;
+    auto surface = std::make_unique<GPUSurfaceVulkanImpeller>(
+        &delegate, context, /*render_to_surface=*/false);
+
+    impeller::PipelineDescriptor desc;
+    desc.SetVertexDescriptor(std::make_shared<impeller::VertexDescriptor>());
+    auto pipeline = context->GetPipelineLibrary()->GetPipeline(desc).Get();
+
+    for (int i = 0; i < 50; ++i) {
+      auto frame = surface->AcquireFrame(DlISize(100, 100));
+      ASSERT_NE(frame, nullptr);
+      EXPECT_TRUE(frame->Submit());
+    }
+    EXPECT_EQ(delegate.begin_count(), 50);
+    EXPECT_EQ(delegate.denial_present_count(), 50);
+  }
+  EXPECT_TRUE(fml::FileExists(temp_dir.fd(), "flutter.impeller.vkcache"));
 }
 
 }  // namespace testing

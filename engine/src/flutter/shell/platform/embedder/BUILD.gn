@@ -384,6 +384,10 @@ if (enable_unittests) {
         "//flutter/vulkan/procs",
       ]
     }
+
+    if (embedder_enable_vulkan && impeller_supports_rendering) {
+      public_deps += [ "//flutter/impeller/renderer/backend/vulkan:mock_vulkan" ]
+    }
   }
 
   executable("embedder_unittests") {
@@ -417,6 +421,35 @@ if (enable_unittests) {
 
     if (test_enable_vulkan) {
       sources += [ "tests/embedder_vk_unittests.cc" ]
+    }
+
+    if (embedder_enable_vulkan && impeller_supports_rendering) {
+      sources += [ "tests/embedder_surface_vulkan_impeller_unittests.cc" ]
+    }
+  }
+
+  if (embedder_enable_vulkan && impeller_supports_rendering) {
+    # Mock-only Vulkan Impeller embedder tests, runnable in release Slimpeller
+    # builds without Ganesh or SwiftShader.
+    executable("embedder_vulkan_impeller_unittests") {
+      testonly = true
+
+      configs += [
+        ":embedder_gpu_configuration_config",
+        "//flutter:export_dynamic_symbols",
+      ]
+
+      include_dirs = [ "." ]
+
+      sources = [ "tests/embedder_surface_vulkan_impeller_unittests.cc" ]
+
+      deps = [
+        ":embedder",
+        ":embedder_gpu_configuration",
+        "//flutter/impeller/renderer/backend/vulkan:mock_vulkan",
+        "//flutter/testing:testing_lib",
+        "//flutter/third_party/googletest:gtest_main",
+      ]
     }
   }
 

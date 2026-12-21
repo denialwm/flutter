@@ -14,6 +14,7 @@
 #include "impeller/display_list/dl_dispatcher.h"
 #include "impeller/renderer/backend/vulkan/command_buffer_vk.h"
 #include "impeller/renderer/backend/vulkan/context_vk.h"
+#include "impeller/renderer/backend/vulkan/pipeline_library_vk.h"
 #include "impeller/renderer/backend/vulkan/surface_context_vk.h"
 #include "impeller/renderer/backend/vulkan/swapchain/surface_vk.h"
 #include "impeller/renderer/backend/vulkan/texture_wrapper_vk.h"
@@ -22,6 +23,21 @@
 #include "impeller/typographer/backends/skia/typographer_context_skia.h"
 
 namespace flutter {
+
+namespace {
+
+void NotifyPipelineLibraryFrameAcquired(
+    const std::shared_ptr<impeller::Context>& impeller_context) {
+  if (!impeller_context) {
+    return;
+  }
+  if (auto pipeline_library = impeller_context->GetPipelineLibrary()) {
+    impeller::PipelineLibraryVK::Cast(*pipeline_library)
+        .DidAcquireSurfaceFrame();
+  }
+}
+
+}  // namespace
 
 GPUSurfaceVulkanImpeller::GPUSurfaceVulkanImpeller(
     GPUSurfaceVulkanDelegate* delegate,
@@ -80,13 +96,17 @@ std::unique_ptr<SurfaceFrame> GPUSurfaceVulkanImpeller::AcquireFrame(
     if (!delegate_->DenialBeginFrame()) {
       return nullptr;
     }
-    auto submit = [delegate = delegate_,
+    auto submit = [delegate = delegate_, impeller_context = impeller_context_,
                    size](const SurfaceFrame& surface_frame) -> bool {
       const std::optional<DlRegion> full = DlRegion(DlIRect::MakeSize(size));
       const auto& info = surface_frame.submit_info();
-      return delegate->DenialPresent(
+      const bool presented = delegate->DenialPresent(
           info.frame_damage.has_value() ? info.frame_damage : full,
           info.buffer_damage.has_value() ? info.buffer_damage : full);
+      if (presented) {
+        NotifyPipelineLibraryFrameAcquired(impeller_context);
+      }
+      return presented;
     };
     return std::make_unique<SurfaceFrame>(
         nullptr, SurfaceFrame::FramebufferInfo{.supports_readback = true},
@@ -104,7 +124,11 @@ std::unique_ptr<SurfaceFrame> GPUSurfaceVulkanImpeller::AcquireFrame(
         [](const SurfaceFrame& surface_frame, DlCanvas* canvas) {
           return true;
         },
-        [](const SurfaceFrame& surface_frame) { return true; }, size);
+        [impeller_context = impeller_context_](const SurfaceFrame&) {
+          NotifyPipelineLibraryFrameAcquired(impeller_context);
+          return true;
+        },
+        size);
   }
 
   if (size.IsEmpty()) {
@@ -267,8 +291,13 @@ std::unique_ptr<SurfaceFrame> GPUSurfaceVulkanImpeller::AcquireFrame(
         }
       }
 
-      return delegate->PresentImage(reinterpret_cast<VkImage>(image.image),
-                                    static_cast<VkFormat>(image.format));
+      const bool presented =
+          delegate->PresentImage(reinterpret_cast<VkImage>(image.image),
+                                 static_cast<VkFormat>(image.format));
+      if (presented) {
+        NotifyPipelineLibraryFrameAcquired(impeller_context);
+      }
+      return presented;
     };
 
     SurfaceFrame::FramebufferInfo framebuffer_info{.supports_readback = true};

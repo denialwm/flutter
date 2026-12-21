@@ -4,18 +4,61 @@
 
 #include "flutter/shell/platform/embedder/embedder_surface_vulkan_impeller.h"
 
+#include <filesystem>
+#include <system_error>
 #include <utility>
 
+#include "flutter/fml/file.h"
 #include "flutter/impeller/entity/vk/entity_shaders_vk.h"
 #include "flutter/impeller/entity/vk/framebuffer_blend_shaders_vk.h"
 #include "flutter/impeller/entity/vk/modern_shaders_vk.h"
 #include "flutter/shell/gpu/gpu_surface_vulkan.h"
 #include "impeller/display_list/aiks_context.h"
 #include "impeller/renderer/backend/vulkan/context_vk.h"
+#include "impeller/renderer/backend/vulkan/pipeline_library_vk.h"
 #include "shell/gpu/gpu_surface_vulkan_impeller.h"
 #include "third_party/skia/include/gpu/ganesh/GrDirectContext.h"
 
 namespace flutter {
+
+fml::UniqueFD EmbedderSurfaceVulkanImpeller::OpenPipelineCacheDirectory(
+    const std::string& persistent_cache_path,
+    bool is_persistent_cache_read_only) {
+  if (persistent_cache_path.empty()) {
+    return {};
+  }
+
+  if (is_persistent_cache_read_only) {
+    fml::UniqueFD dir = fml::OpenDirectory(persistent_cache_path.c_str(),
+                                           /*create_if_necessary=*/false,
+                                           fml::FilePermission::kRead);
+    if (!dir.is_valid()) {
+      FML_LOG(WARNING)
+          << "Could not open read-only Impeller pipeline cache directory: "
+          << persistent_cache_path;
+    }
+    return dir;
+  }
+
+  fml::UniqueFD dir = fml::OpenDirectory(persistent_cache_path.c_str(),
+                                         /*create_if_necessary=*/true,
+                                         fml::FilePermission::kReadWrite);
+  if (!dir.is_valid()) {
+    std::error_code ec;
+    std::filesystem::create_directories(
+        std::filesystem::path(persistent_cache_path), ec);
+    if (!ec) {
+      dir = fml::OpenDirectory(persistent_cache_path.c_str(),
+                               /*create_if_necessary=*/false,
+                               fml::FilePermission::kReadWrite);
+    }
+  }
+  if (!dir.is_valid()) {
+    FML_LOG(WARNING) << "Could not open Impeller pipeline cache directory: "
+                     << persistent_cache_path;
+  }
+  return dir;
+}
 
 EmbedderSurfaceVulkanImpeller::EmbedderSurfaceVulkanImpeller(
     uint32_t version,
@@ -30,7 +73,9 @@ EmbedderSurfaceVulkanImpeller::EmbedderSurfaceVulkanImpeller(
     VkQueue queue,
     const VulkanDispatchTable& vulkan_dispatch_table,
     std::shared_ptr<EmbedderExternalViewEmbedder> external_view_embedder,
-    impeller::Flags impeller_flags)
+    impeller::Flags impeller_flags,
+    std::string persistent_cache_path,
+    bool is_persistent_cache_read_only)
     : vk_(fml::MakeRefCounted<vulkan::VulkanProcTable>(
           vulkan_dispatch_table.get_instance_proc_address)),
       vulkan_dispatch_table_(vulkan_dispatch_table),
@@ -55,6 +100,9 @@ EmbedderSurfaceVulkanImpeller::EmbedderSurfaceVulkanImpeller(
   settings.shader_libraries_data = shader_mappings;
   settings.proc_address_callback =
       vulkan_dispatch_table.get_instance_proc_address;
+  settings.cache_directory = OpenPipelineCacheDirectory(
+      persistent_cache_path, is_persistent_cache_read_only);
+  settings.cache_read_only = is_persistent_cache_read_only;
   settings.flags = impeller_flags;
 
   impeller::ContextVK::EmbedderData data;
@@ -87,7 +135,14 @@ EmbedderSurfaceVulkanImpeller::EmbedderSurfaceVulkanImpeller(
   valid_ = true;
 }
 
-EmbedderSurfaceVulkanImpeller::~EmbedderSurfaceVulkanImpeller() {}
+EmbedderSurfaceVulkanImpeller::~EmbedderSurfaceVulkanImpeller() {
+  if (context_) {
+    if (auto pipeline_library = context_->GetPipelineLibrary()) {
+      impeller::PipelineLibraryVK::Cast(*pipeline_library)
+          .PersistPipelineCacheToDiskSynchronously();
+    }
+  }
+}
 
 std::shared_ptr<impeller::Context>
 EmbedderSurfaceVulkanImpeller::CreateImpellerContext() const {

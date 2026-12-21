@@ -17,10 +17,12 @@ namespace impeller {
 
 PipelineCacheVK::PipelineCacheVK(std::shared_ptr<const Capabilities> caps,
                                  std::shared_ptr<DeviceHolderVK> device_holder,
-                                 fml::UniqueFD cache_directory)
+                                 fml::UniqueFD cache_directory,
+                                 bool is_read_only)
     : caps_(std::move(caps)),
       device_holder_(device_holder),
-      cache_directory_(std::move(cache_directory)) {
+      cache_directory_(std::move(cache_directory)),
+      is_read_only_(is_read_only) {
   if (!caps_ || !device_holder->GetDevice()) {
     return;
   }
@@ -75,6 +77,10 @@ bool PipelineCacheVK::IsValid() const {
   return is_valid_;
 }
 
+bool PipelineCacheVK::IsReadOnly() const {
+  return is_read_only_;
+}
+
 vk::UniquePipeline PipelineCacheVK::CreatePipeline(
     const vk::GraphicsPipelineCreateInfo& info) {
   std::shared_ptr<DeviceHolderVK> strong_device = device_holder_.lock();
@@ -112,7 +118,11 @@ void PipelineCacheVK::PersistCacheToDisk() {
   // PipelineCacheDataPersist should be serialized so that multiple worker
   // threads do not concurrently write to the cache file.
   Lock persist_lock(persist_mutex_);
-  if (!is_valid_) {
+  if (!is_valid_ || is_read_only_ || !cache_directory_.is_valid()) {
+    return;
+  }
+  std::shared_ptr<DeviceHolderVK> strong_device = device_holder_.lock();
+  if (!strong_device) {
     return;
   }
   const auto& vk_caps = CapabilitiesVK::Cast(*caps_);

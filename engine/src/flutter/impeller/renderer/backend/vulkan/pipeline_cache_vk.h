@@ -20,11 +20,14 @@ class PipelineCacheVK {
   // initialization.
   explicit PipelineCacheVK(std::shared_ptr<const Capabilities> caps,
                            std::shared_ptr<DeviceHolderVK> device_holder,
-                           fml::UniqueFD cache_directory);
+                           fml::UniqueFD cache_directory,
+                           bool is_read_only = false);
 
   ~PipelineCacheVK();
 
   bool IsValid() const;
+
+  bool IsReadOnly() const;
 
   vk::UniquePipeline CreatePipeline(const vk::GraphicsPipelineCreateInfo& info);
 
@@ -38,6 +41,7 @@ class PipelineCacheVK {
   const std::shared_ptr<const Capabilities> caps_;
   std::weak_ptr<DeviceHolderVK> device_holder_;
   const fml::UniqueFD cache_directory_;
+  const bool is_read_only_ = false;
   vk::UniquePipelineCache cache_;
   bool is_valid_ = false;
   Mutex persist_mutex_;

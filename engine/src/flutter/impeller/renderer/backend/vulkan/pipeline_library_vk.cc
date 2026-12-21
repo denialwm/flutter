@@ -21,11 +21,13 @@ PipelineLibraryVK::PipelineLibraryVK(
     const std::shared_ptr<DeviceHolderVK>& device_holder,
     std::shared_ptr<const Capabilities> caps,
     fml::UniqueFD cache_directory,
-    std::shared_ptr<fml::ConcurrentTaskRunner> worker_task_runner)
+    std::shared_ptr<fml::ConcurrentTaskRunner> worker_task_runner,
+    bool cache_read_only)
     : device_holder_(device_holder),
       pso_cache_(std::make_shared<PipelineCacheVK>(std::move(caps),
                                                    device_holder,
-                                                   std::move(cache_directory))),
+                                                   std::move(cache_directory),
+                                                   cache_read_only)),
       worker_task_runner_(std::move(worker_task_runner)),
       compile_queue_(PipelineCompileQueueVulkan::Create(worker_task_runner_)) {
   FML_DCHECK(worker_task_runner_);
@@ -36,7 +38,9 @@ PipelineLibraryVK::PipelineLibraryVK(
   is_valid_ = true;
 }
 
-PipelineLibraryVK::~PipelineLibraryVK() = default;
+PipelineLibraryVK::~PipelineLibraryVK() {
+  PersistPipelineCacheToDiskSynchronously();
+}
 
 // |PipelineLibrary|
 bool PipelineLibraryVK::IsValid() const {
@@ -162,7 +166,7 @@ PipelineFuture<PipelineDescriptor> PipelineLibraryVK::GetPipeline(
     return found->second;
   }
 
-  cache_dirty_ = true;
+  cache_dirty_.store(true, std::memory_order_release);
   if (!IsValid()) {
     return {
         descriptor,
@@ -185,12 +189,17 @@ PipelineFuture<PipelineDescriptor> PipelineLibraryVK::GetPipeline(
       return;
     }
 
-    promise->set_value(PipelineVK::Create(
+    auto pipeline = PipelineVK::Create(
         descriptor,                                            //
         PipelineLibraryVK::Cast(*thiz).device_holder_.lock(),  //
         weak_this,                                             //
         next_key                                               //
-        ));
+    );
+    if (pipeline) {
+      PipelineLibraryVK::Cast(*thiz).cache_dirty_.store(
+          true, std::memory_order_release);
+    }
+    promise->set_value(std::move(pipeline));
   };
 
   if (async) {
@@ -213,7 +222,7 @@ PipelineFuture<ComputePipelineDescriptor> PipelineLibraryVK::GetPipeline(
     return found->second;
   }
 
-  cache_dirty_ = true;
+  cache_dirty_.store(true, std::memory_order_release);
   if (!IsValid()) {
     return {
         descriptor,
@@ -247,6 +256,8 @@ PipelineFuture<ComputePipelineDescriptor> PipelineLibraryVK::GetPipeline(
       return;
     }
 
+    PipelineLibraryVK::Cast(*self).cache_dirty_.store(
+        true, std::memory_order_release);
     promise->set_value(std::move(pipeline));
   };
 
@@ -278,11 +289,20 @@ void PipelineLibraryVK::RemovePipelinesWithEntryPoint(
 
 void PipelineLibraryVK::DidAcquireSurfaceFrame() {
   if (++frames_acquired_ == 50u) {
-    if (cache_dirty_) {
-      cache_dirty_ = false;
+    frames_acquired_ = 0;
+    if (pso_cache_ && !pso_cache_->IsReadOnly() &&
+        cache_dirty_.exchange(false, std::memory_order_acq_rel)) {
       PersistPipelineCacheToDisk();
     }
-    frames_acquired_ = 0;
+  }
+}
+
+void PipelineLibraryVK::PersistPipelineCacheToDiskSynchronously() {
+  if (!pso_cache_ || pso_cache_->IsReadOnly()) {
+    return;
+  }
+  if (cache_dirty_.exchange(false, std::memory_order_acq_rel)) {
+    pso_cache_->PersistCacheToDisk();
   }
 }
 

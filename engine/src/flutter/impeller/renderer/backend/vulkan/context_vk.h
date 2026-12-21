@@ -89,6 +89,7 @@ class ContextVK final : public Context,
     PFN_vkGetInstanceProcAddr proc_address_callback = nullptr;
     std::vector<std::shared_ptr<fml::Mapping>> shader_libraries_data;
     fml::UniqueFD cache_directory;
+    bool cache_read_only = false;
     bool enable_validation = false;
     /// If validations are enabled, also enable the synchronization validation
     /// feature of the validation layers. This detects missing or incorrect
