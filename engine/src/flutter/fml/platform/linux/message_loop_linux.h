@@ -6,6 +6,8 @@
 #define FLUTTER_FML_PLATFORM_LINUX_MESSAGE_LOOP_LINUX_H_
 
 #include <atomic>
+#include <cstdint>
+#include <limits>
 
 #include "flutter/fml/macros.h"
 #include "flutter/fml/message_loop_impl.h"
@@ -15,9 +17,17 @@ namespace fml {
 
 class MessageLoopLinux : public MessageLoopImpl {
  private:
+  static constexpr uint32_t kStateAwake = 0;
+  static constexpr uint32_t kStateSleeping = 1;
+  static constexpr uint32_t kStateWoken = 2;
+  static constexpr int64_t kNoWake = std::numeric_limits<int64_t>::max();
+
+  bool use_timerfd_ = false;
   fml::UniqueFD epoll_fd_;
   fml::UniqueFD timer_fd_;
-  bool running_ = false;
+  std::atomic<bool> running_{false};
+  std::atomic<uint32_t> state_{kStateAwake};
+  std::atomic<int64_t> next_wake_ns_{kNoWake};
 
   MessageLoopLinux();
 
@@ -31,6 +41,10 @@ class MessageLoopLinux : public MessageLoopImpl {
 
   // |fml::MessageLoopImpl|
   void WakeUp(fml::TimePoint time_point) override;
+
+  void RunFutex();
+
+  void RunTimerFd();
 
   void OnEventFired();
 
