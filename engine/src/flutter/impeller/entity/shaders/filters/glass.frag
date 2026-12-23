@@ -56,61 +56,113 @@ float selectedCornerRadius(vec2 centered) {
 }
 
 void roundedBoxField(vec2 position,
+                     float bevel,
                      out float signed_distance,
-                     out vec2 outward_normal,
-                     out float normal_confidence) {
+                     out float bevel_u,
+                     out vec2 outward_grad) {
   vec2 half_size = max(frag_info.material_size * 0.5, vec2(0.0001));
   vec2 centered = position - half_size;
+  vec2 abs_c = abs(centered);
   float radius =
       clamp(selectedCornerRadius(centered), 0.0, min(half_size.x, half_size.y));
-  vec2 q = abs(centered) - (half_size - vec2(radius));
+  vec2 q = abs_c - (half_size - vec2(radius));
   vec2 outside = max(q, 0.0);
   signed_distance = length(outside) + min(max(q.x, q.y), 0.0) - radius;
+  bevel_u = 0.0;
+  outward_grad = vec2(0.0);
 
-  // Below the bevel the surface is exactly flat. Its normal does not depend
-  // on the rounded-box gradient, including the inner medial-axis smoothing.
-  if (signed_distance <=
-      -max(frag_info.thickness * frag_info.bevel_width_scale, 0.0001)) {
-    outward_normal = vec2(0.0);
-    normal_confidence = 0.0;
+  // Below the bevel the surface is exactly flat.
+  if (signed_distance <= -bevel) {
     return;
   }
 
-  vec2 sign_position =
+  vec2 side =
       vec2(centered.x < 0.0 ? -1.0 : 1.0, centered.y < 0.0 ? -1.0 : 1.0);
-  // The exact rounded-box distance is non-differentiable on the medial axis
-  // where two edges are equally near.  That axis is normally hidden below the
-  // flat part of a shallow bevel, but becomes visible when the optical
-  // thickness exceeds the corner radius.  Continue the two edge normals with
-  // the gradient of a harmonic smooth-min in the inner corner core.  It is
-  // exactly axis-aligned where the core meets either straight edge and rotates
-  // continuously through the diagonal, avoiding two disagreeing refracted
-  // images without reducing the configured optical depth.
-  if (outside.x > 0.0 && outside.y > 0.0) {
-    outward_normal = normalize(outside) * sign_position;
-  } else if (outside.x > 0.0) {
-    outward_normal = vec2(sign_position.x, 0.0);
-  } else if (outside.y > 0.0) {
-    outward_normal = vec2(0.0, sign_position.y);
-  } else {
-    vec2 inward = max(-q, 0.0);
-    vec2 smooth_weights = vec2(inward.y * inward.y, inward.x * inward.x);
-    // The inner core also crosses the horizontal and vertical centre lines.
-    // Cancel opposing contributions there before normalizing; sign_position
-    // alone flips a nonzero component and splits the refracted image near the
-    // ends of narrow, lightly rounded surfaces. The weight stays unchanged at
-    // either straight-edge join, where the other component is already zero.
-    vec2 core_extent = max(half_size - vec2(radius), vec2(0.0001));
-    smooth_weights *= clamp(abs(centered) / core_extent, 0.0, 1.0);
-    float weight_length = length(smooth_weights);
-    outward_normal = (weight_length > 0.0001 ? smooth_weights / weight_length
-                                             : normalize(vec2(1.0))) *
-                     sign_position;
+  // When the bevel fits within the corner arc (bevel <= radius), every level
+  // set of the exact rounded-box SDF is a smooth concentric rounded rectangle
+  // with unit gradient and no medial-axis crease or corner-center singularity.
+  if (bevel <= radius) {
+    bevel_u = clamp((bevel + signed_distance) / bevel, 0.0, 1.0);
+    if (outside.x > 0.0 && outside.y > 0.0) {
+      outward_grad = normalize(outside) * side;
+    } else if (outside.x > 0.0) {
+      outward_grad = vec2(side.x, 0.0);
+    } else if (outside.y > 0.0) {
+      outward_grad = vec2(0.0, side.y);
+    }
+    return;
   }
-  // Every outward direction converges at the circular corner's centre.  Let
-  // the surface become flat over one physical pixel there so the direction's
-  // unavoidable point singularity cannot become a hot pixel.
-  normal_confidence = smoothstep(0.0, 1.0, length(q));
+
+  // When the bevel is wider than the corner radius (bevel > radius), the exact
+  // SDF creases at 45 degrees inside the corner core (q < 0) and has a point
+  // singularity at q = (0, 0). Parameterize the corner over the bevel square
+  // [0, bevel]^2 from the inner flat plateau corner: rays from (0, 0) to the
+  // exact outer rounded corner yield a smooth height field with exact outer
+  // boundary (u == 1), exact flat interior (u == 0), and no diagonal crease.
+  vec2 ab = max(abs_c - (half_size - vec2(bevel)), 0.0);
+  if (ab.x <= 0.0 && ab.y <= 0.0) {
+    return;
+  }
+  vec2 p = ab / bevel;
+  if (p.y <= 0.0) {
+    bevel_u = min(p.x, 1.0);
+    outward_grad = vec2(side.x, 0.0);
+    return;
+  }
+  if (p.x <= 0.0) {
+    bevel_u = min(p.y, 1.0);
+    outward_grad = vec2(0.0, side.y);
+    return;
+  }
+
+  float rn = radius / bevel;
+  float u_sq = 0.0;
+  vec2 g_sq = vec2(0.0);
+  if (rn < 0.25) {
+    vec2 uab = min(p, vec2(1.0));
+    vec2 uab2 = uab * uab;
+    u_sq = sqrt(max(0.0, uab2.x + uab2.y - uab2.x * uab2.y));
+    float inv_u = 1.0 / max(u_sq, 0.0001);
+    g_sq = vec2(uab.x * (1.0 - uab2.y), uab.y * (1.0 - uab2.x)) * inv_u;
+  }
+  if (radius <= 0.001) {
+    bevel_u = u_sq;
+    outward_grad = g_sq * side;
+    return;
+  }
+
+  float cn = 1.0 - rn;
+  float u_rad;
+  vec2 g_rad;
+  if (p.y <= p.x * cn) {
+    u_rad = min(p.x, 1.0);
+    g_rad = vec2(1.0, 0.0);
+  } else if (p.x <= p.y * cn) {
+    u_rad = min(p.y, 1.0);
+    g_rad = vec2(0.0, 1.0);
+  } else {
+    float r2 = dot(p, p);
+    float diff = p.x - p.y;
+    float rn2 = rn * rn;
+    float cn2 = cn * cn;
+    float s = sqrt(max(rn2 * r2 - cn2 * diff * diff, 1e-8));
+    float denom = cn * (p.x + p.y) + s;
+    float inv_denom = 1.0 / max(denom, 1e-6);
+    float raw_u = r2 * inv_denom;
+    float inv_s = 1.0 / s;
+    vec2 d_denom = vec2(cn + (rn2 * p.x - cn2 * diff) * inv_s,
+                        cn + (rn2 * p.y + cn2 * diff) * inv_s);
+    u_rad = min(raw_u, 1.0);
+    g_rad = (2.0 * p - raw_u * d_denom) * inv_denom;
+  }
+  if (rn < 0.25) {
+    float blend = smoothstep(0.0, 0.25, rn);
+    bevel_u = mix(u_sq, u_rad, blend);
+    outward_grad = mix(g_sq, g_rad, blend) * side;
+  } else {
+    bevel_u = u_rad;
+    outward_grad = g_rad * side;
+  }
 }
 
 vec2 blurredUvOffset(vec2 pixel_offset) {
@@ -128,14 +180,6 @@ vec4 sampleFrost(vec2 pixel_offset, float spread) {
 
 vec3 straightRgb(vec4 color) {
   return color.rgb / max(color.a, 0.00001);
-}
-
-float glassHeight(float signed_distance, float thickness) {
-  if (signed_distance < -thickness) {
-    return thickness;
-  }
-  float x = thickness + signed_distance;
-  return sqrt(max(0.0, thickness * thickness - x * x));
 }
 
 vec3 adaptiveHighlightColor(vec3 background_color) {
@@ -157,31 +201,31 @@ vec3 adaptiveHighlightColor(vec3 background_color) {
   return mix(vec3(1.0), colored_highlight, color_influence);
 }
 
-vec3 glassLighting(vec3 surface_normal,
+vec3 glassLighting(vec2 outward_dir,
                    float signed_distance,
                    float thickness,
-                   float height,
+                   float u,
                    vec2 light_direction,
                    vec3 background_color) {
-  float normalized_height = height / thickness;
-  float surface_shape = clamp((1.0 - normalized_height) * 1.111, 0.0, 1.0);
+  float surface_shape = u * u;
   float thickness_factor = clamp((thickness - 5.0) * 0.5, 0.0, 1.0);
-  float rim_position = signed_distance / frag_info.rim_width;
+  float rim_position =
+      min(signed_distance, 0.0) / max(frag_info.rim_width, 0.0001);
   float rim = 1.0 / (1.0 + frag_info.rim_falloff * rim_position * rim_position);
   if (surface_shape < 0.01 || thickness_factor < 0.01 || rim < 0.01 ||
       frag_info.light_intensity < 0.01 || frag_info.edge_strength < 0.01) {
     return vec3(0.0);
   }
 
-  float main_light = max(0.0, dot(surface_normal.xy, light_direction));
-  float opposite_light = max(0.0, dot(surface_normal.xy, -light_direction));
+  float main_light = max(0.0, dot(outward_dir, light_direction));
+  float opposite_light = max(0.0, dot(outward_dir, -light_direction));
   float influence =
       main_light + opposite_light * frag_info.opposite_light_strength;
+  float directional = mix(0.12, 1.0, influence * influence);
   vec3 highlight_color = adaptiveHighlightColor(background_color);
-  vec3 directional = highlight_color * 0.7 * influence * influence *
-                     frag_info.light_intensity * 2.0;
-  return directional * rim * thickness_factor * surface_shape *
-         frag_info.edge_strength;
+  return highlight_color *
+         (0.42 * directional * frag_info.light_intensity * rim *
+          thickness_factor * surface_shape * frag_info.edge_strength);
 }
 
 vec3 applyGlassTint(vec3 color) {
@@ -211,43 +255,35 @@ vec4 applyMaterialCoverage(vec4 material, float coverage) {
 }
 
 void main() {
-  float signed_distance;
-  vec2 outward_normal;
-  float normal_confidence;
-  roundedBoxField(v_material_position, signed_distance, outward_normal,
-                  normal_confidence);
-
-  if (dot(outward_normal, outward_normal) > 0.0) {
-    outward_normal =
-        normalize(frag_info.normal_transform.xy * outward_normal.x +
-                  frag_info.normal_transform.zw * outward_normal.y);
-  }
-
   float thickness = max(frag_info.thickness, 0.0001);
-  float foreground_alpha = 1.0 - smoothstep(-2.0, 0.0, signed_distance);
-  if (foreground_alpha < 0.01) {
+  float bevel_width = max(thickness * frag_info.bevel_width_scale, 0.0001);
+  float signed_distance;
+  float bevel_u;
+  vec2 outward_grad;
+  roundedBoxField(v_material_position, bevel_width, signed_distance, bevel_u,
+                  outward_grad);
+
+  float foreground_alpha = clamp(0.5 - signed_distance, 0.0, 1.0);
+  if (foreground_alpha < 0.004) {
     frag_color = f16vec4(applyMaterialCoverage(vec4(0.0), 0.0));
     return;
   }
 
-  // This rounded surface and Snell refraction model follows the established
-  // liquid_glass_renderer implementation by Tim Lehmann (MIT). The analytical
-  // boundary gradient is equivalent to the reference shader's SDF derivatives;
-  // roundedBoxField only smooths their undefined inner medial-axis join.
-  vec3 surface_normal = vec3(0.0, 0.0, 1.0);
-  float height = thickness;
+  vec2 outward_dir = vec2(0.0);
   vec2 displacement = vec2(0.0);
-  float bevel_width = thickness * frag_info.bevel_width_scale;
-  if (signed_distance > -bevel_width) {
-    float normal_xy_length =
-        clamp((bevel_width + signed_distance) / bevel_width, 0.0, 1.0) *
-        normal_confidence;
-    float normal_z = sqrt(max(0.0, 1.0 - normal_xy_length * normal_xy_length));
-    surface_normal = normalize(
-        vec3(outward_normal * normal_xy_length / frag_info.bevel_width_scale,
-             normal_z));
-    height =
-        glassHeight(signed_distance / frag_info.bevel_width_scale, thickness);
+  if (signed_distance > -bevel_width && bevel_u > 0.0) {
+    float grad_len = length(outward_grad);
+    if (grad_len > 0.0001) {
+      outward_dir = normalize(frag_info.normal_transform.xy * outward_grad.x +
+                              frag_info.normal_transform.zw * outward_grad.y);
+    }
+    const float kMaxSlope = 0.85;
+    float slope = clamp(kMaxSlope * bevel_u * bevel_u * min(grad_len, 1.0), 0.0,
+                        kMaxSlope);
+    float normal_z = sqrt(max(0.0, 1.0 - slope * slope));
+    vec3 surface_normal = normalize(
+        vec3(outward_dir * (slope / frag_info.bevel_width_scale), normal_z));
+    float height = thickness * normal_z;
     vec3 incident = vec3(0.0, 0.0, -1.0);
     vec3 refracted_ray = refract(incident, surface_normal,
                                  1.0 / max(frag_info.refractive_index, 1.0));
@@ -271,8 +307,8 @@ void main() {
   vec3 material_rgb = applyGlassTint(refracted_rgb);
   vec2 light_direction =
       vec2(cos(frag_info.light_angle), sin(frag_info.light_angle));
-  material_rgb += glassLighting(surface_normal, signed_distance, thickness,
-                                height, light_direction, refracted_rgb);
+  material_rgb += glassLighting(outward_dir, signed_distance, thickness,
+                                bevel_u, light_direction, refracted_rgb);
   float luminance = dot(material_rgb, vec3(0.2126, 0.7152, 0.0722));
   material_rgb = mix(vec3(luminance), material_rgb, frag_info.saturation);
   material_rgb += frag_info.brightness >= 0.0

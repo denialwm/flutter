@@ -35,9 +35,12 @@ float roundedCoverage(vec4 bounds, float corner_radius) {
   vec2 q = abs(v_position - (bounds.xy + bounds.zw) * 0.5) - half_size +
            corner_radius;
   float d = min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - corner_radius;
-  // Derivatives keep the fringe one physical pixel wide during output-scale,
-  // overview and window animation transforms, without stencil/MSAA passes.
-  return clamp(0.5 - d / max(fwidth(d), 0.00001), 0.0, 1.0);
+  // Local units per target pixel from the Jacobian avoids L1 fwidth diagonal
+  // widening on 45-degree corners and jumps on square corners.
+  vec2 dx = dFdx(v_position);
+  vec2 dy = dFdy(v_position);
+  float inv_pixel = inversesqrt(max(abs(dx.x * dy.y - dx.y * dy.x), 1e-12));
+  return clamp(0.5 - d * inv_pixel, 0.0, 1.0);
 }
 
 // The backdrop material may be confined to window-space bounds. Outside them,
@@ -71,7 +74,7 @@ void main() {
         sampleSurface(clamp(v_surface_uv, source_limits.xy, source_limits.zw));
     surface *= surface_opacity;
     if (has_backdrop > 0.5 && material > 0.0 && surface.a > 0.0 &&
-        surface.a * inner > alpha_threshold && surface.a < 1.0 - 1.0 / 1024.0) {
+        surface.a > alpha_threshold && surface.a < 1.0 - 1.0 / 1024.0) {
       vec2 backdrop_uv =
           clamp(v_backdrop_uv, backdrop_limits.xy, backdrop_limits.zw);
       vec4 backdrop = vec4(texture(backdrop_texture_sampler, backdrop_uv,
