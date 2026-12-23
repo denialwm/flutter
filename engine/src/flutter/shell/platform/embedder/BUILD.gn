@@ -386,7 +386,8 @@ if (enable_unittests) {
     }
 
     if (embedder_enable_vulkan && impeller_supports_rendering) {
-      public_deps += [ "//flutter/impeller/renderer/backend/vulkan:mock_vulkan" ]
+      public_deps +=
+          [ "//flutter/impeller/renderer/backend/vulkan:mock_vulkan" ]
     }
   }
 
