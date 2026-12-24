@@ -19,7 +19,8 @@ namespace impeller {
 class RenderTargetCache : public RenderTargetAllocator {
  public:
   explicit RenderTargetCache(std::shared_ptr<Allocator> allocator,
-                             uint32_t keep_alive_frame_count = 4);
+                             uint32_t keep_alive_frame_count = 4,
+                             bool retain_non_memoryless_vulkan = false);
 
   ~RenderTargetCache() = default;
 
@@ -97,6 +98,7 @@ class RenderTargetCache : public RenderTargetAllocator {
 
   std::vector<RenderTargetData> render_target_data_;
   uint32_t keep_alive_frame_count_;
+  bool retain_non_memoryless_vulkan_ = false;
   uint32_t cache_disabled_count_ = 0;
   // Frames open: a canvas replayed inside another (a picture snapshot taken
   // mid-frame) must not mark the outer frame's targets unused.

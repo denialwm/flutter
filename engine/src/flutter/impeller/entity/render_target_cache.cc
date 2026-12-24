@@ -58,7 +58,13 @@ size_t AttachmentBytes(const RenderTarget& target) {
 
 size_t MotionRetentionBytes(const Context& context,
                             std::string_view label,
-                            const RenderTarget& target) {
+                            const RenderTarget& target,
+                            bool retain_non_memoryless_vulkan) {
+  if (retain_non_memoryless_vulkan &&
+      context.GetBackendType() == Context::BackendType::kVulkan &&
+      !context.GetCapabilities()->SupportsDeviceTransientTextures()) {
+    return AttachmentBytes(target);
+  }
   return IsGlassTargetRetentionRequested() &&
                  (label == "Denial pooled glass layer" ||
                   label == "Denial pooled glass material") &&
@@ -70,9 +76,11 @@ size_t MotionRetentionBytes(const Context& context,
 }  // namespace
 
 RenderTargetCache::RenderTargetCache(std::shared_ptr<Allocator> allocator,
-                                     uint32_t keep_alive_frame_count)
+                                     uint32_t keep_alive_frame_count,
+                                     bool retain_non_memoryless_vulkan)
     : RenderTargetAllocator(std::move(allocator)),
-      keep_alive_frame_count_(keep_alive_frame_count) {}
+      keep_alive_frame_count_(keep_alive_frame_count),
+      retain_non_memoryless_vulkan_(retain_non_memoryless_vulkan) {}
 
 void RenderTargetCache::Start() {
   if (frame_depth_++ > 0) {
@@ -102,6 +110,8 @@ void RenderTargetCache::End() {
     return now_us;
   };
 
+  const int64_t motion_idle_ttl_us =
+      retain_non_memoryless_vulkan_ ? 5000000 : 2500000;
   for (RenderTargetData& td : render_target_data_) {
     if (td.used_this_frame) {
       if (td.motion_retained_bytes > 0) {
@@ -113,25 +123,25 @@ void RenderTargetCache::End() {
       retain.push_back(td);
     } else if (td.motion_retained_bytes > 0 &&
                (IsGlassTargetRetentionByBudgetRequested() ||
-                now() - td.motion_last_used_us <= 2500000)) {
+                now() - td.motion_last_used_us <= motion_idle_ttl_us)) {
       motion_idle.push_back(&td);
     }
   }
   // A moving clipped layer revisits a small set of padded sizes. Keeping
-  // these GL objects across the return path avoids relying on a driver's
-  // whole-second BO cache expiry. Limit extra retention independently of the
+  // these GPU objects across animations avoids relying on a driver's
+  // whole-second BO cache expiry and prevents synchronous kernel page-zeroing
+  // stalls on shmem-backed iGPUs. Limit extra retention independently of the
   // existing active/four-frame cache, and prefer the most recently used sizes.
-  // Budget-only retention also avoids timed destruction after glass leaves
-  // the scene. The same byte cap still evicts old entries when space is needed;
-  // unused glass targets alone do not need a clock read in that mode.
   std::sort(motion_idle.begin(), motion_idle.end(),
             [](const auto* a, const auto* b) {
               return a->motion_last_used_us > b->motion_last_used_us;
             });
-  constexpr size_t kMotionIdleBudget = 256u * 1024u * 1024u;
+  const size_t motion_idle_budget = retain_non_memoryless_vulkan_
+                                        ? (64u * 1024u * 1024u)
+                                        : (256u * 1024u * 1024u);
   size_t retained_bytes = 0;
   for (const auto* td : motion_idle) {
-    if (td->motion_retained_bytes <= kMotionIdleBudget - retained_bytes) {
+    if (td->motion_retained_bytes <= motion_idle_budget - retained_bytes) {
       retained_bytes += td->motion_retained_bytes;
       retain.push_back(*td);
     }
@@ -251,8 +261,8 @@ RenderTarget RenderTargetCache::CreateOffscreen(
         .keep_alive_frame_count = keep_alive_frame_count_,  //
         .config = config,                                   //
         .render_target = created_target,                    //
-        .motion_retained_bytes =
-            MotionRetentionBytes(context, label, created_target),
+        .motion_retained_bytes = MotionRetentionBytes(
+            context, label, created_target, retain_non_memoryless_vulkan_),
     });
   }
   return created_target;
@@ -317,8 +327,8 @@ RenderTarget RenderTargetCache::CreateOffscreenMSAA(
         .keep_alive_frame_count = keep_alive_frame_count_,  //
         .config = config,                                   //
         .render_target = created_target,                    //
-        .motion_retained_bytes =
-            MotionRetentionBytes(context, label, created_target),
+        .motion_retained_bytes = MotionRetentionBytes(
+            context, label, created_target, retain_non_memoryless_vulkan_),
     });
   }
   return created_target;

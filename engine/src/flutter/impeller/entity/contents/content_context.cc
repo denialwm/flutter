@@ -572,10 +572,17 @@ ContentContext::ContentContext(
       pipelines_(new Pipelines()),
       tessellator_(std::make_shared<Tessellator>(
           context_->GetCapabilities()->Supports32BitPrimitiveIndices())),
-      render_target_cache_(render_target_allocator == nullptr
-                               ? std::make_shared<RenderTargetCache>(
-                                     context_->GetResourceAllocator())
-                               : std::move(render_target_allocator)),
+      render_target_cache_(
+          render_target_allocator == nullptr
+              ? std::make_shared<RenderTargetCache>(
+                    context_->GetResourceAllocator(),
+                    /*keep_alive_frame_count=*/4,
+                    /*retain_non_memoryless_vulkan=*/
+                    context_->GetBackendType() ==
+                            Context::BackendType::kVulkan &&
+                        !context_->GetCapabilities()
+                             ->SupportsDeviceTransientTextures())
+              : std::move(render_target_allocator)),
       data_host_buffer_(HostBuffer::Create(
           context_->GetResourceAllocator(),
           context_->GetIdleWaiter(),

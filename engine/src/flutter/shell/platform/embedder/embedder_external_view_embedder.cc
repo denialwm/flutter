@@ -82,6 +82,12 @@ static bool DenialRenderAuditRequested() {
   return DenialEnvFlagEnabled("DENIAL_RENDER_AUDIT", "DENIA_RENDER_AUDIT");
 }
 
+static bool DenialRenderAuditSlicesRequested() {
+  static const bool enabled = DenialEnvFlagEnabled("DENIAL_RENDER_AUDIT_SLICES",
+                                                   "DENIA_RENDER_AUDIT_SLICES");
+  return enabled;
+}
+
 static bool DenialDirectDrawRequested() {
   return DenialEnvFlagEnabled("DENIAL_STAGECRAFT_DIRECT_DRAW", nullptr, true);
 }
@@ -3833,29 +3839,72 @@ size_t DenialAttachmentBytes(
          static_cast<size_t>(descriptor.sample_count);
 }
 
-// Slice attachments no render used for this long go: a still screen
-// renders no slices and keeps none.
+// Slice attachments no render used for this long go: a still screen renders no
+// slices and keeps none. Non-memoryless Vulkan GPUs keep their shared scratch
+// attachment pair longer (8s) so back-to-back animations reuse already-faulted
+// pages instead of triggering kernel page zeroing after every 1s pause.
 constexpr fml::TimeDelta kDenialSliceAttachmentIdle =
     fml::TimeDelta::FromSeconds(1);
+constexpr fml::TimeDelta kDenialSliceAttachmentIdleNonMemoryless =
+    fml::TimeDelta::FromSeconds(8);
 
-// The kept attachments a slice of `size` renders with. A multisampled slice
-// takes its size's own: the multisample color is the pass's first
-// attachment and sets the framebuffer's size. A single-sampled slice takes
-// its size's own, else the smallest kept single-sampled depth/stencil that
-// covers it with at most twice its area: a framebuffer takes the color's
-// size, and a larger depth/stencil is valid.
-EmbedderExternalViewEmbedder::DenialSliceAttachments* DenialSliceAttachmentsFor(
+struct DenialSliceAttachmentSlot {
+  EmbedderExternalViewEmbedder::DenialSliceAttachments* attachments = nullptr;
+  DlISize alloc_size;
+};
+
+// The kept attachments a slice of `size` renders with.
+//
+// On non-memoryless Vulkan GPUs (`reuse_larger_msaa`), transient MSAA color
+// and depth/stencil attachments are real device-local memory (up to ~63 MiB at
+// 1080p 4x MSAA). Because Vulkan allows render pass attachments to be larger
+// than the framebuffer/renderArea (which takes the resolve attachment's size),
+// we keep one shared high-water-mark attachment pair sized to at least
+// `frame_size` and `size` per MSAA mode, eliminating per-size allocations and
+// shmem page-zeroing stalls during animations.
+//
+// On memoryless GPUs (where transient attachments cost zero RAM) and GLES, an
+// MSAA slice takes its size's own while a single-sampled slice reuses the
+// smallest kept depth/stencil covering it within 2x area.
+DenialSliceAttachmentSlot DenialSliceAttachmentsFor(
     std::map<std::tuple<int64_t, int64_t, bool>,
              EmbedderExternalViewEmbedder::DenialSliceAttachments>& kept,
     const DlISize& size,
-    bool msaa) {
+    const DlISize& frame_size,
+    bool msaa,
+    bool reuse_larger_msaa) {
+  if (reuse_larger_msaa) {
+    EmbedderExternalViewEmbedder::DenialSliceAttachments* best = nullptr;
+    DlISize best_size;
+    int64_t best_area = 0;
+    for (auto& [other, attachments] : kept) {
+      const auto [width, height, other_msaa] = other;
+      const int64_t other_area = width * height;
+      if (other_msaa == msaa && width >= size.width && height >= size.height &&
+          (!best || other_area < best_area)) {
+        best = &attachments;
+        best_size = DlISize(width, height);
+        best_area = other_area;
+      }
+    }
+    if (best) {
+      return {.attachments = best, .alloc_size = best_size};
+    }
+    const DlISize alloc_size(std::max(frame_size.width, size.width),
+                             std::max(frame_size.height, size.height));
+    const auto alloc_key =
+        std::make_tuple(static_cast<int64_t>(alloc_size.width),
+                        static_cast<int64_t>(alloc_size.height), msaa);
+    return {.attachments = &kept[alloc_key], .alloc_size = alloc_size};
+  }
   const auto key = std::make_tuple(static_cast<int64_t>(size.width),
                                    static_cast<int64_t>(size.height), msaa);
   if (auto found = kept.find(key); found != kept.end() || msaa) {
-    return &kept[key];
+    return {.attachments = &kept[key], .alloc_size = size};
   }
   const int64_t area = size.width * size.height;
   EmbedderExternalViewEmbedder::DenialSliceAttachments* best = nullptr;
+  DlISize best_size = size;
   int64_t best_area = 0;
   for (auto& [other, attachments] : kept) {
     const auto [width, height, other_msaa] = other;
@@ -3864,23 +3913,27 @@ EmbedderExternalViewEmbedder::DenialSliceAttachments* DenialSliceAttachmentsFor(
         height >= size.height && other_area <= area * 2 &&
         (!best || other_area < best_area)) {
       best = &attachments;
+      best_size = DlISize(width, height);
       best_area = other_area;
     }
   }
-  return best ? best : &kept[key];
+  return best ? DenialSliceAttachmentSlot{.attachments = best,
+                                          .alloc_size = best_size}
+              : DenialSliceAttachmentSlot{.attachments = &kept[key],
+                                          .alloc_size = size};
 }
 
-// Drops slice attachments no render used for kDenialSliceAttachmentIdle,
-// then the least recently used ones while the rest exceed a budget: an
-// animation through many slice sizes leaves its attachments behind only
-// for a short time.
+// Drops slice attachments no render used for `idle_timeout`, then the least
+// recently used ones while the rest exceed a budget: an animation through many
+// slice sizes leaves its attachments behind only for a short time.
 void DenialTrimSliceAttachments(
     std::map<std::tuple<int64_t, int64_t, bool>,
              EmbedderExternalViewEmbedder::DenialSliceAttachments>& kept,
-    fml::TimePoint now) {
+    fml::TimePoint now,
+    fml::TimeDelta idle_timeout) {
   constexpr size_t kBudgetBytes = size_t{192} << 20;
-  std::erase_if(kept, [now](const auto& entry) {
-    return now - entry.second.last_used > kDenialSliceAttachmentIdle;
+  std::erase_if(kept, [now, idle_timeout](const auto& entry) {
+    return now - entry.second.last_used > idle_timeout;
   });
   size_t bytes = 0;
   for (const auto& [key, attachments] : kept) {
@@ -3899,20 +3952,61 @@ void DenialTrimSliceAttachments(
 }
 
 // Depth/stencil and MSAA color are cleared and not stored: with
-// `attachments` they are kept there for later renders of this size, else the
-// allocator creates them for this render and they go with the target.
+// `attachments` they are kept there for later renders of this size (or larger
+// shared high-water-mark size `attachment_size` on non-memoryless Vulkan),
+// else the allocator creates them for this render and they go with the target.
 bool DenialRenderSlice(
     impeller::ContentContext& content_context,
     const std::shared_ptr<impeller::Context>& context,
     const EmbedderExternalViewEmbedder::DenialSliceStorage& storage,
     EmbedderExternalViewEmbedder::DenialSliceAttachments* attachments,
+    const DlISize& attachment_size,
     bool msaa,
     const DlIRect& bounds,
     const DlISize& needed,
     const DlMatrix& transformation,
     const sk_sp<DisplayList>& display_list) {
   const impeller::ISize texture_size(storage.size.width, storage.size.height);
+  const impeller::ISize alloc_size(
+      std::max(storage.size.width, attachment_size.width),
+      std::max(storage.size.height, attachment_size.height));
+  const impeller::PixelFormat color_format =
+      storage.texture->GetTextureDescriptor().format;
   impeller::RenderTargetAllocator allocator(context->GetResourceAllocator());
+  if (attachments) {
+    if (msaa && attachments->msaa_color &&
+        attachments->msaa_color->GetTextureDescriptor().format !=
+            color_format) {
+      attachments->msaa_color.reset();
+    }
+    if (alloc_size.width > texture_size.width ||
+        alloc_size.height > texture_size.height) {
+      auto& resource_allocator = *context->GetResourceAllocator();
+      if (msaa && !attachments->msaa_color) {
+        impeller::TextureDescriptor msaa_desc;
+        msaa_desc.storage_mode = impeller::StorageMode::kDeviceTransient;
+        msaa_desc.type = impeller::TextureType::kTexture2DMultisample;
+        msaa_desc.sample_count = impeller::SampleCount::kCount4;
+        msaa_desc.format = color_format;
+        msaa_desc.size = alloc_size;
+        msaa_desc.usage = impeller::TextureUsage::kRenderTarget;
+        attachments->msaa_color = resource_allocator.CreateTexture(msaa_desc);
+      }
+      if (!attachments->depth_stencil) {
+        impeller::TextureDescriptor ds_desc;
+        ds_desc.storage_mode = impeller::StorageMode::kDeviceTransient;
+        if (msaa) {
+          ds_desc.type = impeller::TextureType::kTexture2DMultisample;
+          ds_desc.sample_count = impeller::SampleCount::kCount4;
+        }
+        ds_desc.format =
+            context->GetCapabilities()->GetDefaultDepthStencilFormat();
+        ds_desc.size = alloc_size;
+        ds_desc.usage = impeller::TextureUsage::kRenderTarget;
+        attachments->depth_stencil = resource_allocator.CreateTexture(ds_desc);
+      }
+    }
+  }
   impeller::RenderTarget target;
   if (msaa) {
     target = allocator.CreateOffscreenMSAA(
@@ -3927,7 +4021,8 @@ bool DenialRenderSlice(
         /*existing_color_msaa_texture=*/
         attachments ? attachments->msaa_color : nullptr, storage.texture,
         /*existing_depth_stencil_texture=*/
-        attachments ? attachments->depth_stencil : nullptr);
+        attachments ? attachments->depth_stencil : nullptr,
+        /*target_pixel_format=*/color_format);
   } else {
     target = allocator.CreateOffscreen(
         *context, texture_size, /*mip_count=*/1, "Denial slice",
@@ -3939,7 +4034,8 @@ bool DenialRenderSlice(
         impeller::RenderTarget::kDefaultStencilAttachmentConfig,
         storage.texture,
         /*existing_depth_stencil_texture=*/
-        attachments ? attachments->depth_stencil : nullptr);
+        attachments ? attachments->depth_stencil : nullptr,
+        /*target_pixel_format=*/color_format);
   }
   if (!target.IsValid()) {
     FML_LOG(ERROR) << "Denial slice render target is invalid";
@@ -4142,12 +4238,18 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
     // Storage that slices of this build released, for its later slices.
     std::vector<DenialSliceStorage> pool;
     // Slice attachments are kept on Vulkan, where each would be a fresh
-    // image and memory allocation.
+    // image and memory allocation. On non-memoryless Vulkan GPUs, reuse one
+    // high-water-mark transient MSAA/depth-stencil pair across all sizes.
     const bool keep_attachments =
         context->GetBackendType() == impeller::Context::BackendType::kVulkan;
+    const bool reuse_larger_msaa =
+        keep_attachments &&
+        !context->GetCapabilities()->SupportsDeviceTransientTextures();
     ++denial_slice_frame_;
-    DenialTrimSliceAttachments(denial_slice_attachments_,
-                               fml::TimePoint::Now());
+    DenialTrimSliceAttachments(denial_slice_attachments_, fml::TimePoint::Now(),
+                               reuse_larger_msaa
+                                   ? kDenialSliceAttachmentIdleNonMemoryless
+                                   : kDenialSliceAttachmentIdle);
     // The repaint bounds describe the output's damage clip; slices render
     // in full into their own targets.
     const auto repaint_bounds = content_context.GetFrameRepaintBounds();
@@ -4321,7 +4423,7 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
       entries.push_back({.slice = slice_index});
       ++slice_index;
       DenialSliceRects(view->GetDlRegion(), *bounds, slot.rects);
-      if (audit) {
+      if (audit && DenialRenderAuditSlicesRequested()) {
         // Which ops make a slice's paint region large: a slice blitted by
         // its bounds costs those pixels on every composition.
         const auto& region = view->GetDlRegion();
@@ -4542,16 +4644,18 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
                                         bottom_up, allocations, pool_reuses);
         }
         slices_rendered = slices_rendered || prepared;
-        DenialSliceAttachments* attachments = nullptr;
+        DenialSliceAttachmentSlot attachment_slot;
         if (keep_attachments && prepared) {
-          attachments = DenialSliceAttachmentsFor(denial_slice_attachments_,
-                                                  slot.storage.size, msaa);
-          attachments->last_used = fml::TimePoint::Now();
+          attachment_slot = DenialSliceAttachmentsFor(
+              denial_slice_attachments_, slot.storage.size, pending_frame_size_,
+              msaa, reuse_larger_msaa);
+          attachment_slot.attachments->last_used = fml::TimePoint::Now();
         }
         if (!prepared ||
             !DenialRenderSlice(content_context, context, slot.storage,
-                               attachments, msaa, render_bounds, needed,
-                               render_transformation, render_list)) {
+                               attachment_slot.attachments,
+                               attachment_slot.alloc_size, msaa, render_bounds,
+                               needed, render_transformation, render_list)) {
           composed = false;
           break;
         }
@@ -4700,8 +4804,21 @@ bool EmbedderExternalViewEmbedder::DenialPrepareFrost(
   paint.setBlendMode(DlBlendMode::kSrc);
   builder.DrawImageRect(image, whole, whole, DlImageSampling::kNearestNeighbor,
                         &paint);
+  const bool keep_attachments =
+      context->GetBackendType() == impeller::Context::BackendType::kVulkan;
+  const bool reuse_larger_msaa =
+      keep_attachments &&
+      !context->GetCapabilities()->SupportsDeviceTransientTextures();
+  DenialSliceAttachmentSlot attachment_slot;
+  if (keep_attachments) {
+    attachment_slot = DenialSliceAttachmentsFor(
+        denial_slice_attachments_, storage->size, pending_frame_size_,
+        /*msaa=*/false, reuse_larger_msaa);
+    attachment_slot.attachments->last_used = fml::TimePoint::Now();
+  }
   if (!DenialRenderSlice(content_context, context, storage.value(),
-                         /*attachments=*/nullptr, /*msaa=*/false,
+                         attachment_slot.attachments,
+                         attachment_slot.alloc_size, /*msaa=*/false,
                          DlIRect::MakeSize(size), size, DlMatrix(),
                          builder.Build())) {
     return false;

@@ -42,26 +42,33 @@ bool RenderTarget::IsValid() const {
   }
 
 #ifndef NDEBUG
-  // Validate that all attachments are of the same size.
+  // Validate that attachments match the target size (transient MSAA color and
+  // depth/stencil attachments may be larger than the resolve/color target on
+  // Vulkan, where renderArea and framebuffer dimensions match the resolve
+  // attachment).
   {
-    std::optional<ISize> size;
-    bool sizes_are_same = true;
+    const ISize target_size = GetRenderTargetSize();
+    bool sizes_valid = true;
     auto iterator = [&](const Attachment& attachment) -> bool {
-      ISize attachment_size =
+      const ISize attachment_size =
           SizeForMipLevel(attachment.texture, attachment.mip_level);
-      if (!size.has_value()) {
-        size = attachment_size;
-      }
-      if (size != attachment_size) {
-        sizes_are_same = false;
+      const bool allow_larger =
+          attachment.texture->GetTextureDescriptor().storage_mode ==
+          StorageMode::kDeviceTransient;
+      const bool ok =
+          attachment_size == target_size ||
+          (allow_larger && attachment_size.width >= target_size.width &&
+           attachment_size.height >= target_size.height);
+      if (!ok) {
+        sizes_valid = false;
         return false;
       }
       return true;
     };
     IterateAllAttachments(iterator);
-    if (!sizes_are_same) {
+    if (!sizes_valid) {
       VALIDATION_LOG
-          << "Sizes of all render target attachments are not the same.";
+          << "Sizes of all render target attachments are not compatible.";
       return false;
     }
   }
@@ -170,6 +177,10 @@ bool RenderTarget::HasColorAttachment(size_t index) const {
 std::optional<ISize> RenderTarget::GetColorAttachmentSize(size_t index) const {
   if (index == 0u) {
     if (color0_.has_value()) {
+      if (color0_->resolve_texture &&
+          color0_->resolve_texture != color0_->texture) {
+        return color0_->resolve_texture->GetSize();
+      }
       return SizeForMipLevel(color0_.value().texture,
                              color0_.value().mip_level);
     }
@@ -181,6 +192,10 @@ std::optional<ISize> RenderTarget::GetColorAttachmentSize(size_t index) const {
     return std::nullopt;
   }
 
+  if (found->second.resolve_texture &&
+      found->second.resolve_texture != found->second.texture) {
+    return found->second.resolve_texture->GetSize();
+  }
   return SizeForMipLevel(found->second.texture, found->second.mip_level);
 }
 
@@ -321,7 +336,7 @@ RenderTargetConfig RenderTarget::ToConfig() const {
   }
   const auto& color_attachment = color0_.value();
   return RenderTargetConfig{
-      .size = color_attachment.texture->GetSize(),
+      .size = GetRenderTargetSize(),
       .mip_count = color_attachment.texture->GetMipCount(),
       .has_msaa = color_attachment.resolve_texture != nullptr,
       .has_depth_stencil = depth_.has_value() && stencil_.has_value(),

@@ -150,8 +150,34 @@ AllocatorVK::AllocatorVK(std::weak_ptr<Context> context,
   allocator_info.physicalDevice = physical_device;
   allocator_info.device = device_holder->GetDevice();
   allocator_info.instance = instance;
-  // 4 MB, matching the default used by Skia Vulkan.
-  allocator_info.preferredLargeHeapBlockSize = 4 * 1024 * 1024;
+  // 4 MB on mobile/memoryless GPUs (matching Skia Vulkan). On non-memoryless
+  // GPUs (desktop iGPUs/dGPUs), transient MSAA color and depth/stencil
+  // attachments are real device-local memory (14-33 MiB at 1080p 4x MSAA):
+  // a 4 MiB block size forces every large attachment into a dedicated
+  // vkAllocateMemory/vkFreeMemory pair, stalling shmem-backed iGPUs in kernel
+  // page zeroing. Use up to 64 MiB blocks (capped at heap / 8) so render
+  // targets suballocate from warm VMA blocks instead.
+  constexpr VkDeviceSize kDefaultBlockSize = 4 * 1024 * 1024;
+  constexpr VkDeviceSize kDesktopMaxBlockSize = 64 * 1024 * 1024;
+  VkDeviceSize preferred_block_size = kDefaultBlockSize;
+  if (!capabilities.SupportsDeviceTransientTextures()) {
+    VkDeviceSize largest_device_local_heap = 0;
+    for (uint32_t i = 0; i < memory_properties_.memoryHeapCount; ++i) {
+      const auto& heap = memory_properties_.memoryHeaps[i];
+      if (heap.flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+        largest_device_local_heap =
+            std::max<VkDeviceSize>(largest_device_local_heap, heap.size);
+      }
+    }
+    if (largest_device_local_heap > 0) {
+      const VkDeviceSize eighth =
+          (largest_device_local_heap / 8 / kDefaultBlockSize) *
+          kDefaultBlockSize;
+      preferred_block_size =
+          std::clamp(eighth, kDefaultBlockSize, kDesktopMaxBlockSize);
+    }
+  }
+  allocator_info.preferredLargeHeapBlockSize = preferred_block_size;
   allocator_info.pVulkanFunctions = &proc_table;
 
   VmaAllocator allocator = {};
