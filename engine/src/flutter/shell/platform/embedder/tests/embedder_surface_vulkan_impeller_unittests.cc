@@ -924,7 +924,7 @@ TEST(EmbedderSurfaceVulkanImpellerTest,
   impeller::ContentContext content_context(impeller_context, nullptr);
   ASSERT_TRUE(content_context.IsValid());
 
-  const DlIRect bounds = DlIRect::MakeWH(1920, 1080);
+  const DlRect bounds = DlRect::MakeWH(1920, 1080);
 
   // 1a. Uniform circular rrect blur under anisotropic scale (window open/close
   //     shadow: r = 18, sigma = 16.5, scale = (1.0, 0.7)) stays on direct-draw.
@@ -1155,6 +1155,74 @@ TEST(EmbedderSurfaceVulkanImpellerTest,
   expect_clip_xform_fail([](DisplayListBuilder& b) { b.Skew(0.2f, 0.0f); });
   expect_clip_xform_fail([](DisplayListBuilder& b) { b.Scale(-1.0f, 1.0f); });
   expect_clip_xform_fail([](DisplayListBuilder& b) { b.Scale(-1.0f, 0.0f); });
+}
+
+TEST(EmbedderSurfaceVulkanImpellerTest, DirectDrawKeepsTheClipADrawCrosses) {
+  auto host_context = impeller::testing::MockVulkanContextBuilder().Build();
+  ASSERT_TRUE(host_context && host_context->IsValid());
+  auto surface = MakeMockVulkanImpellerSurface(
+      host_context, MakeMockDispatchTable(), MakeDummyExternalViewEmbedder(),
+      "", /*is_persistent_cache_read_only=*/true);
+  ASSERT_TRUE(IsSurfaceValid(surface));
+  auto impeller_context = surface->CreateImpellerContext();
+  ASSERT_TRUE(impeller_context);
+  impeller::ContentContext content_context(impeller_context, nullptr);
+  ASSERT_TRUE(content_context.IsValid());
+
+  const DlRect frame = DlRect::MakeWH(400, 800);
+  const DlRect list = DlRect::MakeLTRB(0, 200, 400, 600);
+
+  // A card scrolled over a list's top edge, and one inside the list. The
+  // clip around the whole frame cuts neither.
+  DisplayListBuilder builder;
+  builder.ClipRect(frame);
+  builder.ClipRect(list);
+  DlPaint paint;
+  paint.setColor(DlColor::kBlue());
+  builder.DrawRect(DlRect::MakeXYWH(20, 150, 300, 100), paint);
+  builder.DrawRect(DlRect::MakeXYWH(20, 260, 300, 100), paint);
+  EmbedderExternalViewEmbedder::DenialDirectSlice out;
+  const char* fail = nullptr;
+  ASSERT_TRUE(
+      EmbedderExternalViewEmbedder::DenialTryCaptureDirectSliceForTesting(
+          content_context, impeller_context, builder.Build(), frame, out,
+          &fail))
+      << "unexpected fallback: " << (fail ? fail : "");
+  ASSERT_EQ(out.shapes.size(), 2u);
+  ASSERT_EQ(out.shapes[0].clip_count, 1u);
+  const DenialFlutterDirectClip& clip = out.clips[out.shapes[0].clip_first];
+  EXPECT_EQ(clip.kind, 0u);
+  EXPECT_FLOAT_EQ(clip.rect[1], 200.0f);
+  EXPECT_FLOAT_EQ(clip.rect[3], 600.0f);
+  EXPECT_EQ(out.shapes[1].clip_count, 0u);
+
+  // A captured slice moves in place only while it stays clear of the edges it
+  // moves towards, though its own bounds, cut by the clip, never leave it. As
+  // wide as the list, it still scrolls.
+  auto shifts = [&](DlScalar from, DlScalar to) {
+    using Embedder = EmbedderExternalViewEmbedder;
+    auto group_at = [&](DlScalar y) {
+      Embedder::DenialPictureGroup group;
+      group.items.emplace_back();
+      group.matrix = DlMatrix::MakeTranslation({0, y});
+      group.clip = list;
+      group.bounds = DlRect::MakeWH(420, 100);
+      return group;
+    };
+    auto bounds_at = [&](DlScalar y) {
+      return DlIRect::RoundOut(
+          DlRect::MakeXYWH(0, y, 420, 100).IntersectionOrEmpty(list));
+    };
+    Embedder::DenialSlice slot;
+    slot.direct.emplace();
+    slot.group = group_at(from);
+    slot.bounds = bounds_at(from);
+    return Embedder::DenialTryShiftDirectSliceForTesting(slot, bounds_at(to),
+                                                         group_at(to), frame);
+  };
+  EXPECT_TRUE(shifts(300, 280));
+  EXPECT_FALSE(shifts(170, 169));
+  EXPECT_FALSE(shifts(201, 199.5));
 }
 
 }  // namespace testing

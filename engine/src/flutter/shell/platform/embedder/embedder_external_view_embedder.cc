@@ -767,10 +767,10 @@ class DenialDirectSliceCapture final : public DenialRejectDrawsReceiver,
 
   DenialDirectSliceCapture(impeller::ContentContext& content_context,
                            const std::shared_ptr<impeller::Context>& context,
-                           const DlIRect& slice_bounds)
+                           const DlRect& frame_bounds)
       : content_context_(content_context),
         context_(context),
-        slice_bounds_(DlRect::Make(slice_bounds)) {}
+        frame_bounds_(frame_bounds) {}
 
   bool failed() const { return failed_; }
   const char* fail_reason() const { return fail_reason_; }
@@ -1152,7 +1152,7 @@ class DenialDirectSliceCapture final : public DenialRejectDrawsReceiver,
     if (!RecordGroupRect(mapped)) {
       return;
     }
-    const auto [clip_first, clip_count] = EmitClips();
+    const auto [clip_first, clip_count] = EmitClips(mapped);
     DenialFlutterDirectTexQuad q = {};
     q.mode = 0;
     q.image_idx = *image_idx;
@@ -1205,7 +1205,8 @@ class DenialDirectSliceCapture final : public DenialRejectDrawsReceiver,
     if (!RecordGroupRect(mapped)) {
       return;
     }
-    const auto [clip_first, clip_count] = EmitClips();
+    // Glyphs land on whole pixels, up to one outside the frame's bounds.
+    const auto [clip_first, clip_count] = EmitClips(mapped.Expand(1.0f));
     const size_t step_idx = out_.steps.size();
     // Use sentinel is_tex=2 so PushTexQuad never merges a following
     // drawImageRect into this placeholder before ResolveTexts populates it.
@@ -1401,8 +1402,10 @@ class DenialDirectSliceCapture final : public DenialRejectDrawsReceiver,
       state_.clipped_out = true;
       return;
     }
-    // Skip redundant rect clip that fully encloses the slice.
-    if (kind == 0 && mapped.Contains(slice_bounds_)) {
+    // A rect clip around the whole frame cuts nothing. The slice's own bounds
+    // say nothing here: this clip has already cut them. EmitClips leaves out
+    // the clips a single draw lies inside.
+    if (kind == 0 && mapped.Contains(frame_bounds_)) {
       return;
     }
     DenialFlutterDirectClip c = {};
@@ -1482,7 +1485,7 @@ class DenialDirectSliceCapture final : public DenialRejectDrawsReceiver,
     if (!RecordGroupRect(group_rect)) {
       return;
     }
-    const auto [clip_first, clip_count] = EmitClips();
+    const auto [clip_first, clip_count] = EmitClips(group_rect);
     s.kind = kind;
     s.aa = aa ? 1u : 0u;
     s.clip_first = clip_first;
@@ -1560,19 +1563,29 @@ class DenialDirectSliceCapture final : public DenialRejectDrawsReceiver,
     return true;
   }
 
-  std::pair<uint32_t, uint32_t> EmitClips() {
-    const uint32_t count = static_cast<uint32_t>(state_.clips.size());
+  // Records the clips that may cut a draw covering `drawn`: all but the rect
+  // clips that hold it whole.
+  std::pair<uint32_t, uint32_t> EmitClips(const DlRect& drawn) {
+    draw_clips_.clear();
+    for (const DenialFlutterDirectClip& c : state_.clips) {
+      if (c.kind == 0 &&
+          DlRect::MakeLTRB(c.rect[0], c.rect[1], c.rect[2], c.rect[3])
+              .Contains(drawn)) {
+        continue;
+      }
+      draw_clips_.push_back(c);
+    }
+    const uint32_t count = static_cast<uint32_t>(draw_clips_.size());
     if (count == 0) {
       return {0u, 0u};
     }
     if (last_clip_count_ == count &&
-        std::memcmp(state_.clips.data(), out_.clips.data() + last_clip_first_,
+        std::memcmp(draw_clips_.data(), out_.clips.data() + last_clip_first_,
                     count * sizeof(DenialFlutterDirectClip)) == 0) {
       return {last_clip_first_, last_clip_count_};
     }
     const uint32_t first = static_cast<uint32_t>(out_.clips.size());
-    out_.clips.insert(out_.clips.end(), state_.clips.begin(),
-                      state_.clips.end());
+    out_.clips.insert(out_.clips.end(), draw_clips_.begin(), draw_clips_.end());
     last_clip_first_ = first;
     last_clip_count_ = count;
     return {first, count};
@@ -1872,11 +1885,13 @@ class DenialDirectSliceCapture final : public DenialRejectDrawsReceiver,
 
   impeller::ContentContext& content_context_;
   const std::shared_ptr<impeller::Context>& context_;
-  DlRect slice_bounds_;
+  DlRect frame_bounds_;
   PaintState paint_;
   SaveState state_;
   std::vector<SaveState> state_stack_;
   std::vector<LayerGroup> layer_groups_;
+  // EmitClips' list, kept for its storage.
+  std::vector<DenialFlutterDirectClip> draw_clips_;
   uint32_t last_clip_first_ = 0;
   uint32_t last_clip_count_ = 0;
   int nested_depth_ = 0;
@@ -1890,11 +1905,11 @@ bool DenialTryCaptureDirectSlice(
     impeller::ContentContext& content_context,
     const std::shared_ptr<impeller::Context>& context,
     const sk_sp<DisplayList>& display_list,
-    const DlIRect& slice_bounds,
+    const DlRect& frame_bounds,
     EmbedderExternalViewEmbedder::DenialDirectSlice& out,
     bool* atlas_touched,
     const char** fail_reason) {
-  DenialDirectSliceCapture capture(content_context, context, slice_bounds);
+  DenialDirectSliceCapture capture(content_context, context, frame_bounds);
   display_list->Dispatch(capture);
   if (!capture.Finalize(out, atlas_touched)) {
     if (fail_reason) {
@@ -1912,7 +1927,8 @@ bool DenialTryShiftDirectSlice(
     EmbedderExternalViewEmbedder::DenialSlice& slot,
     const DlIRect& bounds,
     const DlMatrix& surface_transform,
-    const EmbedderExternalViewEmbedder::DenialPictureGroup& group) {
+    const EmbedderExternalViewEmbedder::DenialPictureGroup& group,
+    const DlRect& frame_bounds) {
   if (!slot.direct.has_value() || slot.transformation != surface_transform ||
       slot.group.opacity != group.opacity ||
       !surface_transform.IsTranslationScaleOnly()) {
@@ -1930,8 +1946,19 @@ bool DenialTryShiftDirectSlice(
       (group.matrix.m[13] - slot.group.matrix.m[13]) * surface_transform.m[5];
   if (group.clip.has_value()) {
     const DlRect clip_t = group.clip->TransformAndClipBounds(surface_transform);
-    if (!clip_t.Contains(DlRect::Make(slot.bounds)) ||
-        !clip_t.Contains(DlRect::Make(bounds))) {
+    // The slice's bounds are already cut by the clip: only the group's own
+    // tell whether it crosses an edge. One it does not move across cuts it as
+    // before.
+    const auto clear = [&](const DlRect& drawn) {
+      constexpr DlScalar kEps = 1.0f / 64.0f;
+      return (dx == 0.0f || (drawn.GetLeft() >= clip_t.GetLeft() - kEps &&
+                             drawn.GetRight() <= clip_t.GetRight() + kEps)) &&
+             (dy == 0.0f || (drawn.GetTop() >= clip_t.GetTop() - kEps &&
+                             drawn.GetBottom() <= clip_t.GetBottom() + kEps));
+    };
+    if (!clip_t.Contains(frame_bounds) &&
+        (!clear(slot.group.bounds.TransformAndClipBounds(slot.group.matrix)) ||
+         !clear(group.bounds.TransformAndClipBounds(group.matrix)))) {
       return false;
     }
   }
@@ -4587,9 +4614,12 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
       }
 #if defined(SHELL_ENABLE_VULKAN)
       if (can_direct) {
+        const DlRect frame_bounds =
+            DlRect::Make(DlIRect::MakeSize(pending_frame_size_));
         if (same_picture && same_clip &&
             DenialTryShiftDirectSlice(slot, *bounds,
-                                      pending_surface_transformation_, group)) {
+                                      pending_surface_transformation_, group,
+                                      frame_bounds)) {
           if (audit) {
             ++audit->slices_reused;
           }
@@ -4605,7 +4635,7 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
         bool atlas_touched = false;
         const char* fail_reason = nullptr;
         const bool ok = DenialTryCaptureDirectSlice(
-            content_context, context, display_list, *bounds, captured,
+            content_context, context, display_list, frame_bounds, captured,
             &atlas_touched, &fail_reason);
         if (atlas_touched) {
           slices_rendered = true;
@@ -5956,15 +5986,24 @@ void EmbedderExternalViewEmbedder::DenialTrimSliceAttachmentsForTesting(
 }
 
 #ifdef SHELL_ENABLE_VULKAN
+bool EmbedderExternalViewEmbedder::DenialTryShiftDirectSliceForTesting(
+    DenialSlice& slot,
+    const DlIRect& bounds,
+    const DenialPictureGroup& group,
+    const DlRect& frame_bounds) {
+  return DenialTryShiftDirectSlice(slot, bounds, DlMatrix(), group,
+                                   frame_bounds);
+}
+
 bool EmbedderExternalViewEmbedder::DenialTryCaptureDirectSliceForTesting(
     impeller::ContentContext& content_context,
     const std::shared_ptr<impeller::Context>& context,
     const sk_sp<DisplayList>& display_list,
-    const DlIRect& slice_bounds,
+    const DlRect& frame_bounds,
     DenialDirectSlice& out,
     const char** fail_reason) {
   return DenialTryCaptureDirectSlice(content_context, context, display_list,
-                                     slice_bounds, out,
+                                     frame_bounds, out,
                                      /*atlas_touched=*/nullptr, fail_reason);
 }
 #endif  // SHELL_ENABLE_VULKAN

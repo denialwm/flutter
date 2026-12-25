@@ -338,11 +338,17 @@ class EmbedderExternalViewEmbedder final : public ExternalViewEmbedder {
       fml::TimePoint now,
       fml::TimeDelta idle_timeout);
 #ifdef SHELL_ENABLE_VULKAN
+  static bool DenialTryShiftDirectSliceForTesting(
+      DenialSlice& slot,
+      const DlIRect& bounds,
+      const DenialPictureGroup& group,
+      const DlRect& frame_bounds);
+
   static bool DenialTryCaptureDirectSliceForTesting(
       impeller::ContentContext& content_context,
       const std::shared_ptr<impeller::Context>& context,
       const sk_sp<DisplayList>& display_list,
-      const DlIRect& slice_bounds,
+      const DlRect& frame_bounds,
       DenialDirectSlice& out,
       const char** fail_reason = nullptr);
 #endif  // SHELL_ENABLE_VULKAN
