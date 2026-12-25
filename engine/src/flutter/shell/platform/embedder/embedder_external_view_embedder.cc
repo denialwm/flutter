@@ -8,8 +8,10 @@
 #include <algorithm>
 #include <cassert>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -843,6 +845,11 @@ class DenialDirectSliceCapture final : public DenialRejectDrawsReceiver,
     if (failed_) {
       return;
     }
+    if (state_.clipped_out) {
+      state_stack_.push_back(state_);
+      state_.pushed_layer_group = false;
+      return;
+    }
     if (backdrop != nullptr || options.contains_backdrop_filter()) {
       Fail("saveLayer-backdrop");
       return;
@@ -968,16 +975,38 @@ class DenialDirectSliceCapture final : public DenialRejectDrawsReceiver,
         Fail("rrect-blur-sigma");
         return;
       }
-      const auto [min_it, max_it] =
-          std::minmax_element(std::begin(radii), std::end(radii));
-      if (*max_it - *min_it > 0.5f) {
+      // Require all four corners to share the same X radius and the same Y
+      // radius (within 0.5 px) so genuinely asymmetric corners (e.g. rounded
+      // top / sharp bottom) still fall back. When a uniform rounded rect is
+      // stretched anisotropically (scaleX != scaleY during window open/close
+      // animations), allow |rx - ry| bounded by the Gaussian blur sigma, since
+      // the blur kernel softens small corner eccentricity below visibility.
+      const auto [min_x, max_x] =
+          std::minmax({radii[0], radii[2], radii[4], radii[6]});
+      const auto [min_y, max_y] =
+          std::minmax({radii[1], radii[3], radii[5], radii[7]});
+      if (max_x - min_x > 0.5f || max_y - min_y > 0.5f) {
+        Fail("rrect-blur-nonuniform");
+        return;
+      }
+      const float rx =
+          std::min(0.5f * (min_x + max_x), 0.5f * mapped.GetWidth());
+      const float ry =
+          std::min(0.5f * (min_y + max_y), 0.5f * mapped.GetHeight());
+      const DlRoundingRadii& local_radii = rrect.GetRadii();
+      const bool local_uniform_circular =
+          local_radii.AreAllCornersSame() &&
+          std::abs(local_radii.top_left.width - local_radii.top_left.height) <=
+              0.5f;
+      const float aniso_limit =
+          std::max(0.5f, (local_uniform_circular ? 1.5f : 0.5f) * sigma);
+      if (std::abs(rx - ry) > aniso_limit) {
         Fail("rrect-blur-nonuniform");
         return;
       }
       const float pad = std::ceil(sigma * 3.0f) + 1.0f;
       DenialFlutterDirectShape s = {};
-      std::fill(std::begin(s.radii), std::end(s.radii),
-                0.5f * (*min_it + *max_it));
+      std::fill(std::begin(s.radii), std::end(s.radii), 0.5f * (rx + ry));
       s.blur_sigma = sigma;
       EmitShape(s, /*kind=*/4, mapped, mapped.Expand(pad), /*aa=*/true);
       return;
@@ -1218,7 +1247,12 @@ class DenialDirectSliceCapture final : public DenialRejectDrawsReceiver,
   }
 
  private:
-  void OnUnsupportedDraw(const char* op) override { Fail(op); }
+  void OnUnsupportedDraw(const char* op) override {
+    if (failed_ || state_.clipped_out) {
+      return;
+    }
+    Fail(op);
+  }
   DlMatrix& CurrentMatrix() override { return state_.matrix; }
 
   struct PaintState {
@@ -1300,6 +1334,17 @@ class DenialDirectSliceCapture final : public DenialRejectDrawsReceiver,
     }
   }
 
+  bool HasZeroAxisScale() const {
+    const DlMatrix& m = state_.matrix;
+    return m.m[1] == 0.0f && m.m[2] == 0.0f && m.m[3] == 0.0f &&
+           m.m[4] == 0.0f && m.m[6] == 0.0f && m.m[7] == 0.0f &&
+           m.m[8] == 0.0f && m.m[9] == 0.0f && std::isfinite(m.m[10]) &&
+           m.m[11] == 0.0f && m.m[15] == 1.0f && std::isfinite(m.m[0]) &&
+           std::isfinite(m.m[5]) && std::isfinite(m.m[12]) &&
+           std::isfinite(m.m[13]) && m.m[0] >= 0.0f && m.m[5] >= 0.0f &&
+           (m.m[0] == 0.0f || m.m[5] == 0.0f);
+  }
+
   bool CheckAxisScale(const char* reason) {
     if (!state_.matrix.IsTranslationScaleOnly() || state_.matrix.m[0] <= 0.0f ||
         state_.matrix.m[5] <= 0.0f) {
@@ -1310,12 +1355,30 @@ class DenialDirectSliceCapture final : public DenialRejectDrawsReceiver,
   }
 
   bool BeginDraw(const char* xform_reason, bool check_paint = true) {
-    return !failed_ && !state_.clipped_out && CheckAxisScale(xform_reason) &&
-           (!check_paint || CheckBasePaint());
+    if (failed_ || state_.clipped_out) {
+      return false;
+    }
+    if (HasZeroAxisScale()) {
+      // A zero-scale axis-aligned transform collapses filled shapes, images,
+      // and text to zero area (including Gaussian blurs of zero-area shapes).
+      // Keep strokes conservative so edge cases still fall back if needed.
+      if (check_paint && paint_.style != DlDrawStyle::kFill) {
+        Fail(xform_reason);
+      }
+      return false;
+    }
+    return CheckAxisScale(xform_reason) && (!check_paint || CheckBasePaint());
   }
 
   bool PrepareClip(DlClipOp clip_op, const char* xform_reason) {
     if (failed_ || state_.clipped_out) {
+      return false;
+    }
+    if (HasZeroAxisScale()) {
+      if (clip_op == DlClipOp::kIntersect) {
+        state_.clipped_out = true;
+      }
+      // For kDifference, subtracting an empty (zero-area) clip is a no-op.
       return false;
     }
     if (clip_op != DlClipOp::kIntersect) {
@@ -3853,15 +3916,47 @@ struct DenialSliceAttachmentSlot {
   DlISize alloc_size;
 };
 
+int32_t DenialBucketAttachmentExtent(int32_t extent,
+                                     int32_t frame_extent,
+                                     int32_t min_bucket) {
+  const int32_t clamped = std::max(extent, 1);
+  // Step by powers of two from `min_bucket` so growing animations allocate at
+  // most O(log N) times, while small slices stay small instead of eagerly
+  // allocating full-frame attachments.
+  int32_t bucket = std::max(min_bucket, 1);
+  while (bucket < clamped &&
+         bucket <= std::numeric_limits<int32_t>::max() / 2) {
+    bucket *= 2;
+  }
+  if (bucket < clamped) {
+    bucket = clamped;
+  }
+  if (frame_extent > 0) {
+    // Full-screen slices are rounded to kDenialSliceGranularity (e.g. 1080 ->
+    // 1088), so snap near-full-frame buckets (>= 2/3 of the rounded frame
+    // extent) straight to it instead of creating a near-duplicate intermediate
+    // bucket or overshooting to the next power of two.
+    const int32_t rounded_frame = DenialRoundSliceExtent(frame_extent);
+    if (clamped <= rounded_frame &&
+        (bucket >= rounded_frame ||
+         static_cast<int64_t>(bucket) * 3 >=
+             static_cast<int64_t>(rounded_frame) * 2)) {
+      return rounded_frame;
+    }
+  }
+  return bucket;
+}
+
 // The kept attachments a slice of `size` renders with.
 //
 // On non-memoryless Vulkan GPUs (`reuse_larger_msaa`), transient MSAA color
-// and depth/stencil attachments are real device-local memory (up to ~63 MiB at
+// and depth/stencil attachments are real device-local memory (~64 MiB at
 // 1080p 4x MSAA). Because Vulkan allows render pass attachments to be larger
 // than the framebuffer/renderArea (which takes the resolve attachment's size),
-// we keep one shared high-water-mark attachment pair sized to at least
-// `frame_size` and `size` per MSAA mode, eliminating per-size allocations and
-// shmem page-zeroing stalls during animations.
+// we reuse the smallest kept slot covering `size` (so shrinking animations and
+// smaller slices never allocate), and on a miss allocate a stepped
+// power-of-two bucket snapped to the rounded frame extent (so tiny slices stay
+// small while growing animations never thrash per frame).
 //
 // On memoryless GPUs (where transient attachments cost zero RAM) and GLES, an
 // MSAA slice takes its size's own while a single-sampled slice reuses the
@@ -3890,8 +3985,11 @@ DenialSliceAttachmentSlot DenialSliceAttachmentsFor(
     if (best) {
       return {.attachments = best, .alloc_size = best_size};
     }
-    const DlISize alloc_size(std::max(frame_size.width, size.width),
-                             std::max(frame_size.height, size.height));
+    const DlISize alloc_size(
+        DenialBucketAttachmentExtent(size.width, frame_size.width,
+                                     /*min_bucket=*/256),
+        DenialBucketAttachmentExtent(size.height, frame_size.height,
+                                     /*min_bucket=*/128));
     const auto alloc_key =
         std::make_tuple(static_cast<int64_t>(alloc_size.width),
                         static_cast<int64_t>(alloc_size.height), msaa);
@@ -5836,5 +5934,40 @@ bool EmbedderExternalViewEmbedder::DenialTakeSubmitFailure(
   }
   return failed;
 }
+
+#ifdef IMPELLER_SUPPORTS_RENDERING
+EmbedderExternalViewEmbedder::DenialSliceAttachmentSelection
+EmbedderExternalViewEmbedder::DenialSelectSliceAttachmentsForTesting(
+    std::map<std::tuple<int64_t, int64_t, bool>, DenialSliceAttachments>& kept,
+    const DlISize& size,
+    const DlISize& frame_size,
+    bool msaa,
+    bool reuse_larger_msaa) {
+  const DenialSliceAttachmentSlot slot = DenialSliceAttachmentsFor(
+      kept, size, frame_size, msaa, reuse_larger_msaa);
+  return {.attachments = slot.attachments, .alloc_size = slot.alloc_size};
+}
+
+void EmbedderExternalViewEmbedder::DenialTrimSliceAttachmentsForTesting(
+    std::map<std::tuple<int64_t, int64_t, bool>, DenialSliceAttachments>& kept,
+    fml::TimePoint now,
+    fml::TimeDelta idle_timeout) {
+  DenialTrimSliceAttachments(kept, now, idle_timeout);
+}
+
+#ifdef SHELL_ENABLE_VULKAN
+bool EmbedderExternalViewEmbedder::DenialTryCaptureDirectSliceForTesting(
+    impeller::ContentContext& content_context,
+    const std::shared_ptr<impeller::Context>& context,
+    const sk_sp<DisplayList>& display_list,
+    const DlIRect& slice_bounds,
+    DenialDirectSlice& out,
+    const char** fail_reason) {
+  return DenialTryCaptureDirectSlice(content_context, context, display_list,
+                                     slice_bounds, out,
+                                     /*atlas_touched=*/nullptr, fail_reason);
+}
+#endif  // SHELL_ENABLE_VULKAN
+#endif  // IMPELLER_SUPPORTS_RENDERING
 
 }  // namespace flutter

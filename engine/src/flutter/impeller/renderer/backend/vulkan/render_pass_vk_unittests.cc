@@ -206,5 +206,54 @@ TEST(RenderPassVK, SetViewportPropagatesAllUserSuppliedFields) {
   EXPECT_FLOAT_EQ(vp.maxDepth, 0.75f);
 }
 
+TEST(RenderPassVK, LargerTransientMsaaAttachmentsMatchResolveRenderTargetSize) {
+  auto context = MockVulkanContextBuilder().Build();
+  auto allocator = context->GetResourceAllocator();
+
+  TextureDescriptor msaa_desc;
+  msaa_desc.storage_mode = StorageMode::kDeviceTransient;
+  msaa_desc.type = TextureType::kTexture2DMultisample;
+  msaa_desc.sample_count = SampleCount::kCount4;
+  msaa_desc.format = PixelFormat::kR8G8B8A8UNormInt;
+  msaa_desc.size = {1920, 128};
+  msaa_desc.usage = TextureUsage::kRenderTarget;
+  auto msaa_color = allocator->CreateTexture(msaa_desc);
+  ASSERT_TRUE(msaa_color);
+
+  TextureDescriptor ds_desc = msaa_desc;
+  ds_desc.format = context->GetCapabilities()->GetDefaultDepthStencilFormat();
+  auto depth_stencil = allocator->CreateTexture(ds_desc);
+  ASSERT_TRUE(depth_stencil);
+
+  TextureDescriptor resolve_desc;
+  resolve_desc.storage_mode = StorageMode::kDevicePrivate;
+  resolve_desc.type = TextureType::kTexture2D;
+  resolve_desc.sample_count = SampleCount::kCount1;
+  resolve_desc.format = PixelFormat::kR8G8B8A8UNormInt;
+  resolve_desc.size = {1920, 64};
+  resolve_desc.usage = TextureUsage::kRenderTarget | TextureUsage::kShaderRead;
+  auto resolve = allocator->CreateTexture(resolve_desc);
+  ASSERT_TRUE(resolve);
+
+  RenderTargetAllocator rt_allocator(allocator);
+  RenderTarget target = rt_allocator.CreateOffscreenMSAA(
+      *context, {1920, 64}, /*mip_count=*/1, "Bucketed MSAA slice",
+      RenderTarget::AttachmentConfigMSAA{
+          .storage_mode = StorageMode::kDeviceTransient,
+          .resolve_storage_mode = StorageMode::kDevicePrivate,
+          .load_action = LoadAction::kClear,
+          .store_action = StoreAction::kMultisampleResolve,
+          .clear_color = Color::BlackTransparent()},
+      RenderTarget::kDefaultStencilAttachmentConfig, msaa_color, resolve,
+      depth_stencil, PixelFormat::kR8G8B8A8UNormInt);
+  ASSERT_TRUE(target.IsValid());
+  EXPECT_EQ(target.GetRenderTargetSize(), ISize(1920, 64));
+
+  auto cmd_buffer = context->CreateCommandBuffer();
+  auto render_pass = cmd_buffer->CreateRenderPass(target);
+  ASSERT_TRUE(render_pass);
+  EXPECT_TRUE(render_pass->EncodeCommands());
+}
+
 }  // namespace testing
 }  // namespace impeller

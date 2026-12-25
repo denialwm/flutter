@@ -39,6 +39,11 @@ class AllocatorVK final : public Allocator {
       StorageMode mode,
       bool supports_memoryless_textures);
 
+  // Visible for testing.
+  static VkDeviceSize PreferredLargeHeapBlockSize(
+      const vk::PhysicalDeviceMemoryProperties& memory_properties,
+      bool supports_memoryless_textures);
+
  private:
   friend class ContextVK;
 

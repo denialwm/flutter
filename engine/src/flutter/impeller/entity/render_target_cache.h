@@ -5,6 +5,7 @@
 #ifndef FLUTTER_IMPELLER_ENTITY_RENDER_TARGET_CACHE_H_
 #define FLUTTER_IMPELLER_ENTITY_RENDER_TARGET_CACHE_H_
 
+#include <functional>
 #include <string_view>
 
 #include "impeller/renderer/render_target.h"
@@ -75,6 +76,10 @@ class RenderTargetCache : public RenderTargetAllocator {
   // visible for testing.
   size_t CachedTextureCount() const;
 
+  // Visible for testing. Overrides the monotonic clock (in microseconds) used
+  // for idle motion-target TTL expiry.
+  void SetNowUsForTesting(std::function<int64_t()> now_us_fn);
+
  private:
   struct RenderTargetData {
     bool used_this_frame;
@@ -104,6 +109,7 @@ class RenderTargetCache : public RenderTargetAllocator {
   // mid-frame) must not mark the outer frame's targets unused.
   uint32_t frame_depth_ = 0;
   bool allow_larger_next_request_ = false;
+  std::function<int64_t()> now_us_for_testing_;
 
   RenderTargetCache(const RenderTargetCache&) = delete;
 

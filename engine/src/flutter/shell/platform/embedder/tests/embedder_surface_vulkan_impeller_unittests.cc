@@ -5,15 +5,24 @@
 #define FML_USED_ON_EMBEDDER
 
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <thread>
+#include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "flutter/display_list/dl_builder.h"
+#include "flutter/display_list/dl_color.h"
+#include "flutter/display_list/dl_paint.h"
+#include "flutter/display_list/effects/dl_mask_filter.h"
+#include "flutter/display_list/geometry/dl_path_builder.h"
 #include "flutter/fml/file.h"
 #include "flutter/fml/mapping.h"
 #include "flutter/shell/platform/embedder/embedder.h"
@@ -21,6 +30,9 @@
 #include "flutter/shell/platform/embedder/embedder_surface_vulkan_impeller.h"
 #include "flutter/testing/testing.h"  // IWYU pragma: keep
 #include "gtest/gtest.h"
+#include "impeller/entity/contents/content_context.h"
+#include "impeller/entity/render_target_cache.h"
+#include "impeller/renderer/backend/vulkan/allocator_vk.h"
 #include "impeller/renderer/backend/vulkan/context_vk.h"
 #include "impeller/renderer/backend/vulkan/pipeline_library_vk.h"
 #include "impeller/renderer/backend/vulkan/queue_vk.h"
@@ -448,6 +460,701 @@ TEST(EmbedderSurfaceVulkanImpellerTest,
     }
     EXPECT_FALSE(std::filesystem::exists(ro_missing));
   }
+}
+
+namespace {
+
+// Mock Vulkan hook state for testing real VMA block sizing with realistic
+// 1080p MSAA image byte requirements (without allocating actual host memory).
+struct VmaSizingHookState {
+  PFN_vkGetInstanceProcAddr base_proc_addr = nullptr;
+  bool advertise_memoryless = false;
+  VkDeviceSize heap_size = VkDeviceSize{4} << 30;  // 4 GiB desktop iGPU heap.
+  std::unordered_map<VkImage, VkDeviceSize> image_sizes;
+  std::vector<VkDeviceSize> allocate_sizes;
+  uintptr_t next_image_handle = 0x10000;
+  uintptr_t next_memory_handle = 0x20000;
+};
+
+VmaSizingHookState* g_vma_hook = nullptr;
+
+void SizingGetPhysicalDeviceMemoryProperties(
+    VkPhysicalDevice,
+    VkPhysicalDeviceMemoryProperties* props) {
+  *props = {};
+  props->memoryHeapCount = 1;
+  props->memoryHeaps[0].size = g_vma_hook->heap_size;
+  props->memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+  props->memoryTypeCount = g_vma_hook->advertise_memoryless ? 2 : 1;
+  props->memoryTypes[0].heapIndex = 0;
+  props->memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+  if (g_vma_hook->advertise_memoryless) {
+    props->memoryTypes[1].heapIndex = 0;
+    props->memoryTypes[1].propertyFlags =
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+        VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
+  }
+}
+
+void SizingGetPhysicalDeviceMemoryProperties2(
+    VkPhysicalDevice physical_device,
+    VkPhysicalDeviceMemoryProperties2* props) {
+  SizingGetPhysicalDeviceMemoryProperties(physical_device,
+                                          &props->memoryProperties);
+}
+
+VkResult SizingCreateImage(VkDevice,
+                           const VkImageCreateInfo* info,
+                           const VkAllocationCallbacks*,
+                           VkImage* out_image) {
+  const VkImage handle =
+      reinterpret_cast<VkImage>(++g_vma_hook->next_image_handle);
+  const VkDeviceSize samples = std::max<VkDeviceSize>(info->samples, 1u);
+  const VkDeviceSize byte_size =
+      static_cast<VkDeviceSize>(info->extent.width) *
+      static_cast<VkDeviceSize>(info->extent.height) * 4u * samples;
+  g_vma_hook->image_sizes[handle] = std::max<VkDeviceSize>(byte_size, 4096u);
+  *out_image = handle;
+  return VK_SUCCESS;
+}
+
+void SizingDestroyImage(VkDevice, VkImage image, const VkAllocationCallbacks*) {
+  g_vma_hook->image_sizes.erase(image);
+}
+
+void SizingGetImageMemoryRequirements2(
+    VkDevice,
+    const VkImageMemoryRequirementsInfo2* info,
+    VkMemoryRequirements2* out_req) {
+  auto it = g_vma_hook->image_sizes.find(info->image);
+  out_req->memoryRequirements.size =
+      it != g_vma_hook->image_sizes.end() ? it->second : 4096u;
+  out_req->memoryRequirements.alignment = 4096u;
+  out_req->memoryRequirements.memoryTypeBits =
+      g_vma_hook->advertise_memoryless ? 3u : 1u;
+  for (auto* next = static_cast<VkBaseOutStructure*>(out_req->pNext);
+       next != nullptr; next = next->pNext) {
+    if (next->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
+      auto* ded = reinterpret_cast<VkMemoryDedicatedRequirements*>(next);
+      ded->prefersDedicatedAllocation = VK_FALSE;
+      ded->requiresDedicatedAllocation = VK_FALSE;
+    }
+  }
+}
+
+void SizingGetImageMemoryRequirements(VkDevice device,
+                                      VkImage image,
+                                      VkMemoryRequirements* out_req) {
+  VkImageMemoryRequirementsInfo2 info = {
+      VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2};
+  info.image = image;
+  VkMemoryRequirements2 req2 = {VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+  SizingGetImageMemoryRequirements2(device, &info, &req2);
+  *out_req = req2.memoryRequirements;
+}
+
+VkResult SizingAllocateMemory(VkDevice,
+                              const VkMemoryAllocateInfo* info,
+                              const VkAllocationCallbacks*,
+                              VkDeviceMemory* out_memory) {
+  g_vma_hook->allocate_sizes.push_back(info->allocationSize);
+  *out_memory =
+      reinterpret_cast<VkDeviceMemory>(++g_vma_hook->next_memory_handle);
+  return VK_SUCCESS;
+}
+
+void SizingFreeMemory(VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {}
+
+PFN_vkVoidFunction LookupSizingDeviceProc(const char* name) {
+  if (std::strcmp(name, "vkCreateImage") == 0) {
+    return reinterpret_cast<PFN_vkVoidFunction>(SizingCreateImage);
+  }
+  if (std::strcmp(name, "vkDestroyImage") == 0) {
+    return reinterpret_cast<PFN_vkVoidFunction>(SizingDestroyImage);
+  }
+  if (std::strcmp(name, "vkGetImageMemoryRequirements") == 0) {
+    return reinterpret_cast<PFN_vkVoidFunction>(
+        SizingGetImageMemoryRequirements);
+  }
+  if (std::strcmp(name, "vkGetImageMemoryRequirements2") == 0 ||
+      std::strcmp(name, "vkGetImageMemoryRequirements2KHR") == 0) {
+    return reinterpret_cast<PFN_vkVoidFunction>(
+        SizingGetImageMemoryRequirements2);
+  }
+  if (std::strcmp(name, "vkAllocateMemory") == 0) {
+    return reinterpret_cast<PFN_vkVoidFunction>(SizingAllocateMemory);
+  }
+  if (std::strcmp(name, "vkFreeMemory") == 0) {
+    return reinterpret_cast<PFN_vkVoidFunction>(SizingFreeMemory);
+  }
+  return nullptr;
+}
+
+PFN_vkVoidFunction SizingGetDeviceProcAddr(VkDevice device, const char* name) {
+  if (auto proc = LookupSizingDeviceProc(name)) {
+    return proc;
+  }
+  auto base_get_device_proc = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
+      g_vma_hook->base_proc_addr(VK_NULL_HANDLE, "vkGetDeviceProcAddr"));
+  return base_get_device_proc(device, name);
+}
+
+PFN_vkVoidFunction SizingGetInstanceProcAddr(VkInstance instance,
+                                             const char* name) {
+  if (std::strcmp(name, "vkGetInstanceProcAddr") == 0) {
+    return reinterpret_cast<PFN_vkVoidFunction>(SizingGetInstanceProcAddr);
+  }
+  if (std::strcmp(name, "vkGetDeviceProcAddr") == 0) {
+    return reinterpret_cast<PFN_vkVoidFunction>(SizingGetDeviceProcAddr);
+  }
+  if (std::strcmp(name, "vkGetPhysicalDeviceMemoryProperties") == 0) {
+    return reinterpret_cast<PFN_vkVoidFunction>(
+        SizingGetPhysicalDeviceMemoryProperties);
+  }
+  if (std::strcmp(name, "vkGetPhysicalDeviceMemoryProperties2") == 0 ||
+      std::strcmp(name, "vkGetPhysicalDeviceMemoryProperties2KHR") == 0) {
+    return reinterpret_cast<PFN_vkVoidFunction>(
+        SizingGetPhysicalDeviceMemoryProperties2);
+  }
+  if (auto proc = LookupSizingDeviceProc(name)) {
+    return proc;
+  }
+  return g_vma_hook->base_proc_addr(instance, name);
+}
+
+struct ScopedVmaSizingHook {
+  VmaSizingHookState state;
+  std::shared_ptr<impeller::ContextVK> context;
+
+  ScopedVmaSizingHook(bool advertise_memoryless,
+                      VkDeviceSize heap_size = VkDeviceSize{4} << 30) {
+    state.advertise_memoryless = advertise_memoryless;
+    state.heap_size = heap_size;
+    // Initialize default mock dispatcher first so we have a valid base proc.
+    auto seed = impeller::testing::MockVulkanContextBuilder().Build();
+    state.base_proc_addr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr;
+    g_vma_hook = &state;
+    context =
+        impeller::testing::MockVulkanContextBuilder()
+            .SetSettingsCallback([](impeller::ContextVK::Settings& settings) {
+              settings.proc_address_callback = SizingGetInstanceProcAddr;
+            })
+            .Build();
+  }
+
+  ~ScopedVmaSizingHook() {
+    if (context) {
+      context->Shutdown();
+      context.reset();
+    }
+    g_vma_hook = nullptr;
+  }
+};
+
+}  // namespace
+
+TEST(EmbedderSurfaceVulkanImpellerTest,
+     AllocatorVKPreferredBlockSizeAndSuballocation) {
+  constexpr VkDeviceSize kMiB = 1024 * 1024;
+  impeller::vk::PhysicalDeviceMemoryProperties props;
+  props.memoryHeapCount = 1;
+  props.memoryHeaps[0].flags = impeller::vk::MemoryHeapFlagBits::eDeviceLocal;
+  props.memoryHeaps[0].size = 8192 * kMiB;
+
+  // Memoryless mobile GPUs keep 4 MiB blocks.
+  EXPECT_EQ(impeller::AllocatorVK::PreferredLargeHeapBlockSize(
+                props, /*supports_memoryless_textures=*/true),
+            4 * kMiB);
+  // Desktop non-memoryless GPUs use 128 MiB blocks (capped at heap / 8).
+  EXPECT_EQ(impeller::AllocatorVK::PreferredLargeHeapBlockSize(
+                props, /*supports_memoryless_textures=*/false),
+            128 * kMiB);
+  props.memoryHeaps[0].size = 512 * kMiB;
+  EXPECT_EQ(impeller::AllocatorVK::PreferredLargeHeapBlockSize(
+                props, /*supports_memoryless_textures=*/false),
+            64 * kMiB);
+  props.memoryHeaps[0].size = 16 * kMiB;
+  EXPECT_EQ(impeller::AllocatorVK::PreferredLargeHeapBlockSize(
+                props, /*supports_memoryless_textures=*/false),
+            4 * kMiB);
+
+  // Live VMA test on a 4 GiB non-memoryless Vulkan heap:
+  // 1. A small slice (1920x128 4x MSAA = 3.75 MiB) starts with a 16 MiB VMA
+  //    block (1/8 of 128 MiB), not 64 or 128 MiB.
+  // 2. A raw 1080p 4x MSAA offscreen target (1920x1088: 31.875 + 31.875 +
+  //    7.97 MiB) suballocates inside a single 64 MiB VMA block (resolve reuses
+  //    free space in the 16 MiB block) with zero dedicated allocations.
+  // 3. A tile/CCS-aligned 1080p+ 4x MSAA target (2048x1088: 34 + 34 + 8.5 MiB,
+  //    each MSAA attachment > 32 MiB) suballocates all three attachments inside
+  //    a single 128 MiB VMA block instead of falling back to dedicated
+  //    vkAllocateMemory calls (which happened at the old 64 MiB block cap).
+  ScopedVmaSizingHook hook(/*advertise_memoryless=*/false,
+                           /*heap_size=*/VkDeviceSize{4} << 30);
+  ASSERT_TRUE(hook.context && hook.context->IsValid());
+  ASSERT_FALSE(
+      hook.context->GetCapabilities()->SupportsDeviceTransientTextures());
+
+  auto allocator = hook.context->GetResourceAllocator();
+  hook.state.allocate_sizes.clear();
+
+  impeller::TextureDescriptor small_msaa;
+  small_msaa.storage_mode = impeller::StorageMode::kDeviceTransient;
+  small_msaa.type = impeller::TextureType::kTexture2DMultisample;
+  small_msaa.sample_count = impeller::SampleCount::kCount4;
+  small_msaa.format = impeller::PixelFormat::kR8G8B8A8UNormInt;
+  small_msaa.size = {1920, 128};
+  small_msaa.usage = impeller::TextureUsage::kRenderTarget;
+  auto small_color = allocator->CreateTexture(small_msaa);
+  ASSERT_TRUE(small_color);
+  ASSERT_EQ(hook.state.allocate_sizes.size(), 1u);
+  EXPECT_EQ(hook.state.allocate_sizes[0], 16 * kMiB);
+
+  hook.state.allocate_sizes.clear();
+  impeller::RenderTargetAllocator rt_allocator(allocator);
+  auto full_1080p = rt_allocator.CreateOffscreenMSAA(
+      *hook.context, {1920, 1088}, /*mip_count=*/1, "1080p saveLayer");
+  ASSERT_TRUE(full_1080p.IsValid());
+  ASSERT_EQ(hook.state.allocate_sizes.size(), 1u);
+  EXPECT_EQ(hook.state.allocate_sizes[0], 64 * kMiB);
+
+  hook.state.allocate_sizes.clear();
+  auto aligned_1080p = rt_allocator.CreateOffscreenMSAA(
+      *hook.context, {2048, 1088}, /*mip_count=*/1, "aligned 1080p saveLayer");
+  ASSERT_TRUE(aligned_1080p.IsValid());
+  ASSERT_EQ(hook.state.allocate_sizes.size(), 1u);
+  EXPECT_EQ(hook.state.allocate_sizes[0], 128 * kMiB);
+}
+
+TEST(EmbedderSurfaceVulkanImpellerTest,
+     RenderTargetCacheNonMemorylessVulkanBudgetAndExpiry) {
+  // Non-memoryless Vulkan context: 192 MiB idle budget retains 1080p 4x MSAA
+  // offscreen targets (~71.7 MiB each) across idle frames, enforces LRU at
+  // 192 MiB, and drops them cleanly after the 5s idle TTL.
+  {
+    ScopedVmaSizingHook hook(/*advertise_memoryless=*/false);
+    ASSERT_TRUE(hook.context && hook.context->IsValid());
+    ASSERT_FALSE(
+        hook.context->GetCapabilities()->SupportsDeviceTransientTextures());
+
+    int64_t fake_now_us = 1000000;
+    impeller::RenderTargetCache cache(hook.context->GetResourceAllocator(),
+                                      /*keep_alive_frame_count=*/0,
+                                      /*retain_non_memoryless_vulkan=*/true);
+    cache.SetNowUsForTesting([&]() { return fake_now_us; });
+
+    // 1. Single 1080p 4x MSAA target (~71.7 MiB > old 64 MiB budget) stays
+    //    retained across idle frames within TTL.
+    cache.Start();
+    auto t1 = cache.CreateOffscreenMSAA(*hook.context, {1920, 1088}, 1);
+    ASSERT_TRUE(t1.IsValid());
+    cache.End();
+    EXPECT_EQ(cache.CachedTextureCount(), 1u);
+
+    for (int i = 0; i < 6; ++i) {
+      fake_now_us += 16000;
+      cache.Start();
+      cache.End();
+      EXPECT_EQ(cache.CachedTextureCount(), 1u);
+    }
+
+    // 2. Two distinct 1080p MSAA targets (~143.4 MiB <= 192 MiB) both stay
+    //    retained; adding a third (~215.1 MiB > 192 MiB) evicts the oldest.
+    fake_now_us += 100000;
+    cache.Start();
+    auto t2 = cache.CreateOffscreenMSAA(*hook.context, {1920, 1080}, 1);
+    ASSERT_TRUE(t2.IsValid());
+    cache.End();
+    EXPECT_EQ(cache.CachedTextureCount(), 2u);
+
+    fake_now_us += 100000;
+    cache.Start();
+    auto t3 = cache.CreateOffscreenMSAA(*hook.context, {1920, 1024}, 1);
+    ASSERT_TRUE(t3.IsValid());
+    cache.End();
+    EXPECT_EQ(cache.CachedTextureCount(), 3u);
+
+    // Next idle frame: all 3 enter motion_idle; oldest (t1) is evicted to stay
+    // within 192 MiB, leaving the 2 most recent.
+    fake_now_us += 16000;
+    cache.Start();
+    cache.End();
+    EXPECT_EQ(cache.CachedTextureCount(), 2u);
+
+    // 3. Advancing past the 5s idle TTL drops all idle targets cleanly.
+    fake_now_us += 6000000;
+    cache.Start();
+    cache.End();
+    EXPECT_EQ(cache.CachedTextureCount(), 0u);
+  }
+
+  // Memoryless mobile Vulkan context: zero regression (no extra motion
+  // retention after keep_alive_frame_count expires).
+  {
+    ScopedVmaSizingHook hook(/*advertise_memoryless=*/true);
+    ASSERT_TRUE(hook.context && hook.context->IsValid());
+    ASSERT_TRUE(
+        hook.context->GetCapabilities()->SupportsDeviceTransientTextures());
+
+    int64_t fake_now_us = 1000000;
+    impeller::RenderTargetCache cache(hook.context->GetResourceAllocator(),
+                                      /*keep_alive_frame_count=*/0,
+                                      /*retain_non_memoryless_vulkan=*/true);
+    cache.SetNowUsForTesting([&]() { return fake_now_us; });
+
+    cache.Start();
+    auto t1 = cache.CreateOffscreenMSAA(*hook.context, {1920, 1088}, 1);
+    ASSERT_TRUE(t1.IsValid());
+    cache.End();
+    EXPECT_EQ(cache.CachedTextureCount(), 1u);
+
+    fake_now_us += 16000;
+    cache.Start();
+    cache.End();
+    EXPECT_EQ(cache.CachedTextureCount(), 0u);
+  }
+}
+
+TEST(EmbedderSurfaceVulkanImpellerTest,
+     DenialSliceAttachmentsBucketReuseAndTrim) {
+  std::map<std::tuple<int64_t, int64_t, bool>,
+           EmbedderExternalViewEmbedder::DenialSliceAttachments>
+      kept;
+  const DlISize frame_1080p(1920, 1080);
+
+  // 1. Tiny top-bar MSAA slice (1920x64) allocates 1920x128, NOT full
+  // 1920x1080.
+  auto top_bar =
+      EmbedderExternalViewEmbedder::DenialSelectSliceAttachmentsForTesting(
+          kept, DlISize(1920, 64), frame_1080p, /*msaa=*/true,
+          /*reuse_larger_msaa=*/true);
+  EXPECT_EQ(top_bar.alloc_size, DlISize(1920, 128));
+  EXPECT_EQ(kept.size(), 1u);
+
+  // Smaller slice covered by 1920x128 reuses it without allocating.
+  auto popup =
+      EmbedderExternalViewEmbedder::DenialSelectSliceAttachmentsForTesting(
+          kept, DlISize(320, 64), frame_1080p, /*msaa=*/true,
+          /*reuse_larger_msaa=*/true);
+  EXPECT_EQ(popup.attachments, top_bar.attachments);
+  EXPECT_EQ(popup.alloc_size, DlISize(1920, 128));
+  EXPECT_EQ(kept.size(), 1u);
+
+  // 2. Near-full-screen slice (1920x960) snaps to rounded 1080p (1920x1088),
+  //    and full-screen rounded slice (1920x1088) reuses the exact same slot.
+  auto large =
+      EmbedderExternalViewEmbedder::DenialSelectSliceAttachmentsForTesting(
+          kept, DlISize(1920, 960), frame_1080p, /*msaa=*/true,
+          /*reuse_larger_msaa=*/true);
+  EXPECT_EQ(large.alloc_size, DlISize(1920, 1088));
+  EXPECT_EQ(kept.size(), 2u);
+
+  auto full =
+      EmbedderExternalViewEmbedder::DenialSelectSliceAttachmentsForTesting(
+          kept, DlISize(1920, 1088), frame_1080p, /*msaa=*/true,
+          /*reuse_larger_msaa=*/true);
+  EXPECT_EQ(full.attachments, large.attachments);
+  EXPECT_EQ(full.alloc_size, DlISize(1920, 1088));
+  EXPECT_EQ(kept.size(), 2u);
+
+  // 3. Shrinking animation allocates zero new slots; small slices still prefer
+  //    the smaller covering slot (1920x128) so 1920x1088 can expire at idle.
+  auto mid_shrink =
+      EmbedderExternalViewEmbedder::DenialSelectSliceAttachmentsForTesting(
+          kept, DlISize(1280, 704), frame_1080p, /*msaa=*/true,
+          /*reuse_larger_msaa=*/true);
+  EXPECT_EQ(mid_shrink.attachments, large.attachments);
+  EXPECT_EQ(kept.size(), 2u);
+
+  auto bar_again =
+      EmbedderExternalViewEmbedder::DenialSelectSliceAttachmentsForTesting(
+          kept, DlISize(1920, 64), frame_1080p, /*msaa=*/true,
+          /*reuse_larger_msaa=*/true);
+  EXPECT_EQ(bar_again.attachments, top_bar.attachments);
+
+  // 4. Growing animation from empty uses O(log N) stepped buckets (no thrash).
+  kept.clear();
+  const DlISize growth[] = {
+      {128, 64},  {192, 64},  {256, 128},  {384, 192},   {512, 256},
+      {704, 384}, {960, 512}, {1280, 704}, {1920, 1088},
+  };
+  for (const DlISize& s : growth) {
+    auto slot =
+        EmbedderExternalViewEmbedder::DenialSelectSliceAttachmentsForTesting(
+            kept, s, frame_1080p, /*msaa=*/true, /*reuse_larger_msaa=*/true);
+    EXPECT_GE(slot.alloc_size.width, s.width);
+    EXPECT_GE(slot.alloc_size.height, s.height);
+  }
+  EXPECT_LE(kept.size(), 4u);
+
+  // 5. Memoryless mobile mode (reuse_larger_msaa = false) keeps exact MSAA
+  //    slice sizes (zero mobile regression).
+  kept.clear();
+  auto mobile_small =
+      EmbedderExternalViewEmbedder::DenialSelectSliceAttachmentsForTesting(
+          kept, DlISize(320, 64), frame_1080p, /*msaa=*/true,
+          /*reuse_larger_msaa=*/false);
+  EXPECT_EQ(mobile_small.alloc_size, DlISize(320, 64));
+
+  // 6. Idle TTL expiry drops stale slots cleanly.
+  const fml::TimePoint t0 =
+      fml::TimePoint::FromEpochDelta(fml::TimeDelta::FromSeconds(100));
+  mobile_small.attachments->last_used = t0;
+  EmbedderExternalViewEmbedder::DenialTrimSliceAttachmentsForTesting(
+      kept, t0 + fml::TimeDelta::FromSeconds(7),
+      fml::TimeDelta::FromSeconds(8));
+  EXPECT_EQ(kept.size(), 1u);
+  EmbedderExternalViewEmbedder::DenialTrimSliceAttachmentsForTesting(
+      kept, t0 + fml::TimeDelta::FromSeconds(9),
+      fml::TimeDelta::FromSeconds(8));
+  EXPECT_TRUE(kept.empty());
+}
+
+TEST(EmbedderSurfaceVulkanImpellerTest,
+     DirectDrawAnisotropicRRectBlurAndZeroScaleClips) {
+  auto host_context = impeller::testing::MockVulkanContextBuilder().Build();
+  ASSERT_TRUE(host_context && host_context->IsValid());
+  auto surface = MakeMockVulkanImpellerSurface(
+      host_context, MakeMockDispatchTable(), MakeDummyExternalViewEmbedder(),
+      "", /*is_persistent_cache_read_only=*/true);
+  ASSERT_TRUE(IsSurfaceValid(surface));
+  auto impeller_context = surface->CreateImpellerContext();
+  ASSERT_TRUE(impeller_context);
+  impeller::ContentContext content_context(impeller_context, nullptr);
+  ASSERT_TRUE(content_context.IsValid());
+
+  const DlIRect bounds = DlIRect::MakeWH(1920, 1080);
+
+  // 1a. Uniform circular rrect blur under anisotropic scale (window open/close
+  //     shadow: r = 18, sigma = 16.5, scale = (1.0, 0.7)) stays on direct-draw.
+  {
+    DisplayListBuilder builder;
+    builder.Scale(1.0f, 0.7f);
+    DlPaint paint;
+    paint.setColor(DlColor::kBlack());
+    paint.setMaskFilter(DlBlurMaskFilter::Make(DlBlurStyle::kNormal, 16.5f));
+    builder.DrawRoundRect(DlRoundRect::MakeRectXY(
+                              DlRect::MakeXYWH(40, 40, 800, 600), 18.0f, 18.0f),
+                          paint);
+    EmbedderExternalViewEmbedder::DenialDirectSlice out;
+    const char* fail = nullptr;
+    EXPECT_TRUE(
+        EmbedderExternalViewEmbedder::DenialTryCaptureDirectSliceForTesting(
+            content_context, impeller_context, builder.Build(), bounds, out,
+            &fail))
+        << "unexpected fallback: " << (fail ? fail : "");
+    ASSERT_EQ(out.shapes.size(), 1u);
+    EXPECT_EQ(out.shapes[0].kind, 4u);
+    EXPECT_FLOAT_EQ(out.shapes[0].blur_sigma, 16.5f);
+    EXPECT_NEAR(out.shapes[0].radii[0], 0.5f * (18.0f + 12.6f), 1e-3f);
+  }
+
+  // 1b. Stronger anisotropic window open/close (r = 20, sigma = 16.5,
+  //     scale = (1.0, 0.15) -> |rx - ry| = 17 <= 1.5 * 16.5) stays on direct.
+  {
+    DisplayListBuilder builder;
+    builder.Scale(1.0f, 0.15f);
+    DlPaint paint;
+    paint.setColor(DlColor::kBlack());
+    paint.setMaskFilter(DlBlurMaskFilter::Make(DlBlurStyle::kNormal, 16.5f));
+    builder.DrawRoundRect(DlRoundRect::MakeRectXY(
+                              DlRect::MakeXYWH(40, 40, 800, 600), 20.0f, 20.0f),
+                          paint);
+    EmbedderExternalViewEmbedder::DenialDirectSlice out;
+    const char* fail = nullptr;
+    EXPECT_TRUE(
+        EmbedderExternalViewEmbedder::DenialTryCaptureDirectSliceForTesting(
+            content_context, impeller_context, builder.Build(), bounds, out,
+            &fail))
+        << "unexpected fallback: " << (fail ? fail : "");
+    ASSERT_EQ(out.shapes.size(), 1u);
+    EXPECT_EQ(out.shapes[0].kind, 4u);
+  }
+
+  // 1c. Genuinely mismatched corners (top rounded, bottom sharp) still fail.
+  {
+    DisplayListBuilder builder;
+    DlPaint paint;
+    paint.setColor(DlColor::kBlack());
+    paint.setMaskFilter(DlBlurMaskFilter::Make(DlBlurStyle::kNormal, 16.5f));
+    DlRoundingRadii asymmetric;
+    asymmetric.top_left = DlSize(16.0f, 16.0f);
+    asymmetric.top_right = DlSize(16.0f, 16.0f);
+    asymmetric.bottom_right = DlSize(0.0f, 0.0f);
+    asymmetric.bottom_left = DlSize(0.0f, 0.0f);
+    builder.DrawRoundRect(DlRoundRect::MakeRectRadii(
+                              DlRect::MakeXYWH(40, 40, 400, 300), asymmetric),
+                          paint);
+    EmbedderExternalViewEmbedder::DenialDirectSlice out;
+    const char* fail = nullptr;
+    EXPECT_FALSE(
+        EmbedderExternalViewEmbedder::DenialTryCaptureDirectSliceForTesting(
+            content_context, impeller_context, builder.Build(), bounds, out,
+            &fail));
+    ASSERT_NE(fail, nullptr);
+    EXPECT_STREQ(fail, "rrect-blur-nonuniform");
+  }
+
+  // 1d. Sharp / lightly-blurred elliptical corners (sigma = 1.0, rx = 24,
+  //     ry = 4) still fail back to Impeller.
+  {
+    DisplayListBuilder builder;
+    builder.Scale(1.0f, 4.0f / 24.0f);
+    DlPaint paint;
+    paint.setColor(DlColor::kBlack());
+    paint.setMaskFilter(DlBlurMaskFilter::Make(DlBlurStyle::kNormal, 1.0f));
+    builder.DrawRoundRect(DlRoundRect::MakeRectXY(
+                              DlRect::MakeXYWH(40, 40, 400, 300), 24.0f, 24.0f),
+                          paint);
+    EmbedderExternalViewEmbedder::DenialDirectSlice out;
+    const char* fail = nullptr;
+    EXPECT_FALSE(
+        EmbedderExternalViewEmbedder::DenialTryCaptureDirectSliceForTesting(
+            content_context, impeller_context, builder.Build(), bounds, out,
+            &fail));
+    ASSERT_NE(fail, nullptr);
+    EXPECT_STREQ(fail, "rrect-blur-nonuniform");
+  }
+
+  // 1e. Intentionally elliptical local rrect with large eccentricity (rx = 40,
+  //     ry = 10, sigma = 16.5 -> diff = 30 > 0.5 * 16.5) still fails.
+  {
+    DisplayListBuilder builder;
+    DlPaint paint;
+    paint.setColor(DlColor::kBlack());
+    paint.setMaskFilter(DlBlurMaskFilter::Make(DlBlurStyle::kNormal, 16.5f));
+    builder.DrawRoundRect(DlRoundRect::MakeRectXY(
+                              DlRect::MakeXYWH(40, 40, 400, 300), 40.0f, 10.0f),
+                          paint);
+    EmbedderExternalViewEmbedder::DenialDirectSlice out;
+    const char* fail = nullptr;
+    EXPECT_FALSE(
+        EmbedderExternalViewEmbedder::DenialTryCaptureDirectSliceForTesting(
+            content_context, impeller_context, builder.Build(), bounds, out,
+            &fail));
+    ASSERT_NE(fail, nullptr);
+    EXPECT_STREQ(fail, "rrect-blur-nonuniform");
+  }
+
+  // 2a. Zero-scale clipRect / clipRRect / clipOval / clipPath (scaleX == 0 or
+  //     scaleY == 0) marks the scope clipped out cleanly instead of failing
+  //     with clipRect-xform, and restores cleanly outside the save block.
+  //     Use fractional translation + is_aa = true (where DisplayListBuilder's
+  //     RoundOut keeps a 1 px cull rect and genuinely records the clip ops)
+  //     plus an unbounded DrawColor inside the clipped scope so none of the
+  //     ops are stripped before Dispatch.
+  DlPaint white_paint;
+  white_paint.setColor(DlColor::kWhite());
+
+  const std::pair<float, float> zero_scales[] = {
+      {0.0f, 1.0f},
+      {1.0f, 0.0f},
+      {0.0f, 0.0f},
+  };
+  for (const auto [sx, sy] : zero_scales) {
+    DisplayListBuilder builder;
+
+    builder.Save();
+    builder.Translate(100.5f, 50.5f);
+    builder.Scale(sx, sy);
+    builder.ClipRect(DlRect::MakeWH(300, 200), DlClipOp::kIntersect, true);
+    // Unsupported draw inside a zero-scale clipped-out scope is skipped too
+    // (and keeps DisplayListBuilder from pruning the preceding clip).
+    builder.DrawColor(DlColor::kRed(), DlBlendMode::kSrcOver);
+    builder.Restore();
+
+    builder.Save();
+    builder.Translate(100.5f, 50.5f);
+    builder.Scale(sx, sy);
+    builder.ClipRoundRect(
+        DlRoundRect::MakeRectXY(DlRect::MakeWH(100, 100), 8, 8),
+        DlClipOp::kIntersect, true);
+    builder.DrawColor(DlColor::kRed(), DlBlendMode::kSrcOver);
+    builder.Restore();
+
+    builder.Save();
+    builder.Translate(100.5f, 50.5f);
+    builder.Scale(sx, sy);
+    builder.ClipOval(DlRect::MakeWH(100, 100), DlClipOp::kIntersect, true);
+    builder.DrawColor(DlColor::kRed(), DlBlendMode::kSrcOver);
+    builder.Restore();
+
+    builder.Save();
+    builder.Translate(100.5f, 50.5f);
+    builder.Scale(sx, sy);
+    DlPathBuilder path_builder;
+    path_builder.MoveTo(DlPoint(0, 0));
+    path_builder.LineTo(DlPoint(50, 0));
+    path_builder.LineTo(DlPoint(25, 50));
+    path_builder.Close();
+    builder.ClipPath(path_builder.TakePath(), DlClipOp::kIntersect, true);
+    builder.DrawColor(DlColor::kRed(), DlBlendMode::kSrcOver);
+    builder.Restore();
+
+    // Visible rect outside the collapsed scopes must still be captured.
+    builder.DrawRect(DlRect::MakeXYWH(10, 20, 80, 40), white_paint);
+
+    auto dl = builder.Build();
+    // Confirm all four zero-scale clipped blocks actually reached the DL.
+    ASSERT_GT(dl->op_count(true), 4u);
+
+    EmbedderExternalViewEmbedder::DenialDirectSlice out;
+    const char* fail = nullptr;
+    EXPECT_TRUE(
+        EmbedderExternalViewEmbedder::DenialTryCaptureDirectSliceForTesting(
+            content_context, impeller_context, dl, bounds, out, &fail))
+        << "sx=" << sx << " sy=" << sy << " fail=" << (fail ? fail : "");
+    ASSERT_EQ(out.shapes.size(), 1u);
+    EXPECT_FLOAT_EQ(out.shapes[0].rect[0], 10.0f);
+    EXPECT_FLOAT_EQ(out.shapes[0].rect[1], 20.0f);
+    EXPECT_FLOAT_EQ(out.shapes[0].rect[2], 90.0f);
+    EXPECT_FLOAT_EQ(out.shapes[0].rect[3], 60.0f);
+  }
+
+  // 2b. kDifference clip under zero scale is a no-op (does not fail with
+  //     clip-diff or clipRect-xform, and does not clip out subsequent draws).
+  {
+    DisplayListBuilder builder;
+    builder.Save();
+    builder.Scale(0.0f, 1.0f);
+    builder.ClipRect(DlRect::MakeWH(100, 100), DlClipOp::kDifference, false);
+    builder.DrawRect(DlRect::MakeWH(100, 100), white_paint);
+    builder.Restore();
+    builder.DrawRect(DlRect::MakeXYWH(5, 5, 20, 20), white_paint);
+
+    auto dl = builder.Build();
+    EmbedderExternalViewEmbedder::DenialDirectSlice out;
+    const char* fail = nullptr;
+    EXPECT_TRUE(
+        EmbedderExternalViewEmbedder::DenialTryCaptureDirectSliceForTesting(
+            content_context, impeller_context, dl, bounds, out, &fail))
+        << "unexpected fallback: " << (fail ? fail : "");
+    EXPECT_EQ(out.shapes.size(), 1u);
+  }
+
+  // 2c. Rotations, skews, and negative scales (including negative + zero) still
+  //     fail clipRect-xform.
+  auto expect_clip_xform_fail = [&](auto apply_transform) {
+    DisplayListBuilder builder;
+    builder.Translate(100.5f, 50.5f);
+    apply_transform(builder);
+    builder.ClipRect(DlRect::MakeWH(100, 100), DlClipOp::kIntersect, true);
+    builder.DrawColor(DlColor::kWhite(), DlBlendMode::kSrcOver);
+    auto dl = builder.Build();
+    ASSERT_GT(dl->op_count(true), 0u);
+    EmbedderExternalViewEmbedder::DenialDirectSlice out;
+    const char* fail = nullptr;
+    EXPECT_FALSE(
+        EmbedderExternalViewEmbedder::DenialTryCaptureDirectSliceForTesting(
+            content_context, impeller_context, dl, bounds, out, &fail));
+    ASSERT_NE(fail, nullptr);
+    EXPECT_STREQ(fail, "clipRect-xform");
+  };
+  expect_clip_xform_fail([](DisplayListBuilder& b) { b.Rotate(15.0f); });
+  expect_clip_xform_fail([](DisplayListBuilder& b) { b.Skew(0.2f, 0.0f); });
+  expect_clip_xform_fail([](DisplayListBuilder& b) { b.Scale(-1.0f, 1.0f); });
+  expect_clip_xform_fail([](DisplayListBuilder& b) { b.Scale(-1.0f, 0.0f); });
 }
 
 }  // namespace testing

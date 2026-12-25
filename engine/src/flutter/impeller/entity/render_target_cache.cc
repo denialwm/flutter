@@ -103,9 +103,11 @@ void RenderTargetCache::End() {
   int64_t now_us = 0;
   auto now = [&] {
     if (now_us == 0) {
-      now_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                   std::chrono::steady_clock::now().time_since_epoch())
-                   .count();
+      now_us = now_us_for_testing_
+                   ? now_us_for_testing_()
+                   : std::chrono::duration_cast<std::chrono::microseconds>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+                         .count();
     }
     return now_us;
   };
@@ -136,8 +138,12 @@ void RenderTargetCache::End() {
             [](const auto* a, const auto* b) {
               return a->motion_last_used_us > b->motion_last_used_us;
             });
+  // A single 1080p 4x MSAA offscreen saveLayer target is ~71-75 MiB (color +
+  // depth/stencil + resolve), so match DenialTrimSliceAttachments's 192 MiB
+  // budget on non-memoryless desktop Vulkan while keeping idle TTL expiry so
+  // idle RAM drops back cleanly.
   const size_t motion_idle_budget = retain_non_memoryless_vulkan_
-                                        ? (64u * 1024u * 1024u)
+                                        ? (192u * 1024u * 1024u)
                                         : (256u * 1024u * 1024u);
   size_t retained_bytes = 0;
   for (const auto* td : motion_idle) {
@@ -336,6 +342,10 @@ RenderTarget RenderTargetCache::CreateOffscreenMSAA(
 
 size_t RenderTargetCache::CachedTextureCount() const {
   return render_target_data_.size();
+}
+
+void RenderTargetCache::SetNowUsForTesting(std::function<int64_t()> now_us_fn) {
+  now_us_for_testing_ = std::move(now_us_fn);
 }
 
 }  // namespace impeller

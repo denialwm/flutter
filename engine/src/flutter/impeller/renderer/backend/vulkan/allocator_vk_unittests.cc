@@ -76,6 +76,39 @@ TEST(AllocatorVKTest, MemoryTypeSelectionTwoHeap) {
   EXPECT_EQ(AllocatorVK::FindMemoryTypeIndex(4, properties), -1);
 }
 
+TEST(AllocatorVKTest, PreferredLargeHeapBlockSize) {
+  constexpr VkDeviceSize kMiB = 1024 * 1024;
+  vk::PhysicalDeviceMemoryProperties properties;
+  properties.memoryHeapCount = 1;
+  properties.memoryHeaps[0].flags = vk::MemoryHeapFlagBits::eDeviceLocal;
+
+  // Memoryless mobile GPUs keep the 4 MiB block size regardless of heap size.
+  properties.memoryHeaps[0].size = 8192 * kMiB;
+  EXPECT_EQ(AllocatorVK::PreferredLargeHeapBlockSize(
+                properties, /*supports_memoryless_textures=*/true),
+            4 * kMiB);
+
+  // Desktop non-memoryless GPUs scale up to 128 MiB (capped at heap / 8).
+  EXPECT_EQ(AllocatorVK::PreferredLargeHeapBlockSize(
+                properties, /*supports_memoryless_textures=*/false),
+            128 * kMiB);
+
+  properties.memoryHeaps[0].size = 1024 * kMiB;
+  EXPECT_EQ(AllocatorVK::PreferredLargeHeapBlockSize(
+                properties, /*supports_memoryless_textures=*/false),
+            128 * kMiB);
+
+  properties.memoryHeaps[0].size = 512 * kMiB;
+  EXPECT_EQ(AllocatorVK::PreferredLargeHeapBlockSize(
+                properties, /*supports_memoryless_textures=*/false),
+            64 * kMiB);
+
+  properties.memoryHeaps[0].size = 16 * kMiB;
+  EXPECT_EQ(AllocatorVK::PreferredLargeHeapBlockSize(
+                properties, /*supports_memoryless_textures=*/false),
+            4 * kMiB);
+}
+
 TEST(AllocatorVKTest, ImageResourceKeepsVulkanDeviceAlive) {
   std::shared_ptr<Texture> texture;
   std::weak_ptr<Allocator> weak_allocator;

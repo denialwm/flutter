@@ -319,6 +319,35 @@ class EmbedderExternalViewEmbedder final : public ExternalViewEmbedder {
   void SetExistingDamageCallback(
       ExistingDamageCallback existing_damage_callback);
 
+#ifdef IMPELLER_SUPPORTS_RENDERING
+  // Visible for testing.
+  struct DenialSliceAttachmentSelection {
+    DenialSliceAttachments* attachments = nullptr;
+    DlISize alloc_size;
+  };
+  static DenialSliceAttachmentSelection DenialSelectSliceAttachmentsForTesting(
+      std::map<std::tuple<int64_t, int64_t, bool>, DenialSliceAttachments>&
+          kept,
+      const DlISize& size,
+      const DlISize& frame_size,
+      bool msaa,
+      bool reuse_larger_msaa);
+  static void DenialTrimSliceAttachmentsForTesting(
+      std::map<std::tuple<int64_t, int64_t, bool>, DenialSliceAttachments>&
+          kept,
+      fml::TimePoint now,
+      fml::TimeDelta idle_timeout);
+#ifdef SHELL_ENABLE_VULKAN
+  static bool DenialTryCaptureDirectSliceForTesting(
+      impeller::ContentContext& content_context,
+      const std::shared_ptr<impeller::Context>& context,
+      const sk_sp<DisplayList>& display_list,
+      const DlIRect& slice_bounds,
+      DenialDirectSlice& out,
+      const char** fail_reason = nullptr);
+#endif  // SHELL_ENABLE_VULKAN
+#endif  // IMPELLER_SUPPORTS_RENDERING
+
  private:
   friend class EmbedderExternalViewEmbedderTestPeer;
 
