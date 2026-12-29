@@ -167,6 +167,7 @@ absl::StatusOr<ImageDecoderImpeller::ImageInfo> ToImageInfo(
       .size =
           impeller::ISize(sk_image_format.width(), sk_image_format.height()),
       .format = pixel_format.value(),
+      .is_opaque = sk_image_format.isOpaque(),
   }};
 }
 
@@ -655,7 +656,9 @@ ImageDecoderImpeller::UnsafeUploadTextureToPrivate(
   context->DisposeThreadLocalCachedResources();
 
   return std::make_pair(
-      impeller::DlImageImpeller::Make(std::move(result_texture)),
+      impeller::DlImageImpeller::Make(
+          std::move(result_texture), DlImage::OwningContext::kIO,
+          /*is_external_texture=*/false, image_info.is_opaque),
       std::string());
 }
 
@@ -756,8 +759,11 @@ ImageDecoderImpeller::UploadTextureToStorage(
 
   context->DisposeThreadLocalCachedResources();
 
-  return std::make_pair(impeller::DlImageImpeller::Make(std::move(texture)),
-                        std::string());
+  return std::make_pair(
+      impeller::DlImageImpeller::Make(
+          std::move(texture), DlImage::OwningContext::kIO,
+          /*is_external_texture=*/false, image_info.isOpaque()),
+      std::string());
 }
 
 // |ImageDecoder|

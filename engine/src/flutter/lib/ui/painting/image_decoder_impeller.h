@@ -66,6 +66,7 @@ class ImageDecoderImpeller final : public ImageDecoder {
   struct ImageInfo {
     impeller::ISize size;
     impeller::PixelFormat format = impeller::PixelFormat::kUnknown;
+    bool is_opaque = false;
   };
 
   struct DecompressResult {

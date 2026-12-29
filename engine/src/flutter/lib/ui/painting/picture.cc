@@ -7,6 +7,7 @@
 #include <memory>
 #include <utility>
 
+#include "flutter/display_list/utils/dl_receiver_utils.h"
 #include "flutter/fml/make_copyable.h"
 #include "flutter/lib/ui/painting/canvas.h"
 #include "flutter/lib/ui/painting/display_list_deferred_image_gpu_skia.h"
@@ -141,11 +142,274 @@ size_t Picture::GetAllocationSize() const {
 }
 
 #if IMPELLER_SUPPORTS_RENDERING
+namespace {
+
+// Conservatively determines whether rasterizing `display_list` into a
+// `width x height` snapshot guarantees alpha == 1.0 at every pixel: true only
+// when an unclipped, untransformed full-bounds opaque fill or opaque image
+// covers the snapshot and no draw uses a blend mode that can lower alpha.
+class PictureOpacityChecker final : public virtual DlOpReceiver,
+                                    public IgnoreAttributeDispatchHelper,
+                                    public IgnoreDrawDispatchHelper {
+ public:
+  PictureOpacityChecker(uint32_t width, uint32_t height)
+      : bounds_(DlRect::MakeWH(width, height)) {}
+
+  bool IsOpaque() const { return !failed_ && covered_; }
+
+  void setDrawStyle(DlDrawStyle style) override { style_ = style; }
+  void setColor(DlColor color) override { color_ = color; }
+  void setBlendMode(DlBlendMode mode) override { blend_ = mode; }
+  void setColorSource(const DlColorSource* source) override {
+    color_source_ = source != nullptr;
+  }
+  void setImageFilter(const DlImageFilter* filter) override {
+    image_filter_ = filter != nullptr;
+  }
+  void setColorFilter(const DlColorFilter* filter) override {
+    color_filter_ = filter != nullptr;
+  }
+  void setMaskFilter(const DlMaskFilter* filter) override {
+    mask_filter_ = filter != nullptr;
+  }
+  void setInvertColors(bool invert) override { invert_ = invert; }
+
+  void save() override { stack_.push_back(dirty_state_); }
+  void saveLayer(const DlRect&,
+                 const SaveLayerOptions,
+                 const DlImageFilter*,
+                 std::optional<int64_t>) override {
+    stack_.push_back(dirty_state_);
+    failed_ = true;
+  }
+  void restore() override {
+    if (!stack_.empty()) {
+      dirty_state_ = stack_.back();
+      stack_.pop_back();
+    }
+  }
+
+  void clipRect(const DlRect&, DlClipOp, bool) override { dirty_state_ = true; }
+  void clipOval(const DlRect&, DlClipOp, bool) override { dirty_state_ = true; }
+  void clipRoundRect(const DlRoundRect&, DlClipOp, bool) override {
+    dirty_state_ = true;
+  }
+  void clipPath(const DlPath&, DlClipOp, bool) override { dirty_state_ = true; }
+  void clipRoundSuperellipse(const DlRoundSuperellipse&,
+                             DlClipOp,
+                             bool) override {
+    dirty_state_ = true;
+  }
+
+  void translate(DlScalar, DlScalar) override { dirty_state_ = true; }
+  void scale(DlScalar, DlScalar) override { dirty_state_ = true; }
+  void rotate(DlScalar) override { dirty_state_ = true; }
+  void skew(DlScalar, DlScalar) override { dirty_state_ = true; }
+  void transform2DAffine(DlScalar,
+                         DlScalar,
+                         DlScalar,
+                         DlScalar,
+                         DlScalar,
+                         DlScalar) override {
+    dirty_state_ = true;
+  }
+  void transformFullPerspective(DlScalar,
+                                DlScalar,
+                                DlScalar,
+                                DlScalar,
+                                DlScalar,
+                                DlScalar,
+                                DlScalar,
+                                DlScalar,
+                                DlScalar,
+                                DlScalar,
+                                DlScalar,
+                                DlScalar,
+                                DlScalar,
+                                DlScalar,
+                                DlScalar,
+                                DlScalar) override {
+    dirty_state_ = true;
+  }
+  void transformReset() override { dirty_state_ = true; }
+
+  void drawColor(DlColor color, DlBlendMode mode) override {
+    if (!dirty_state_ &&
+        (mode == DlBlendMode::kSrc || mode == DlBlendMode::kSrcOver) &&
+        color.isOpaque()) {
+      covered_ = true;
+      return;
+    }
+    if (mode != DlBlendMode::kSrcOver) {
+      failed_ = true;
+    }
+  }
+
+  void drawPaint() override {
+    if (!dirty_state_ && IsOpaqueSolidPaint()) {
+      covered_ = true;
+      return;
+    }
+    CheckSrcOver();
+  }
+
+  void drawRect(const DlRect& rect) override {
+    if (!dirty_state_ && IsOpaqueSolidPaint() && CoversBounds(rect)) {
+      covered_ = true;
+      return;
+    }
+    CheckSrcOver();
+  }
+
+  void drawImage(const sk_sp<DlImage> image,
+                 const DlPoint& point,
+                 DlImageSampling,
+                 bool render_with_attributes) override {
+    if (!dirty_state_ && image && image->isOpaque() &&
+        IsOpaqueImagePaint(render_with_attributes) &&
+        CoversBounds(DlRect::MakeXYWH(point.x, point.y, image->width(),
+                                      image->height()))) {
+      covered_ = true;
+      return;
+    }
+    if (render_with_attributes) {
+      CheckSrcOver();
+    }
+  }
+
+  void drawImageRect(const sk_sp<DlImage> image,
+                     const DlRect&,
+                     const DlRect& dst,
+                     DlImageSampling,
+                     bool render_with_attributes,
+                     DlSrcRectConstraint) override {
+    if (!dirty_state_ && image && image->isOpaque() &&
+        IsOpaqueImagePaint(render_with_attributes) && CoversBounds(dst)) {
+      covered_ = true;
+      return;
+    }
+    if (render_with_attributes) {
+      CheckSrcOver();
+    }
+  }
+
+  void drawLine(const DlPoint&, const DlPoint&) override { CheckSrcOver(); }
+  void drawDashedLine(const DlPoint&,
+                      const DlPoint&,
+                      DlScalar,
+                      DlScalar) override {
+    CheckSrcOver();
+  }
+  void drawOval(const DlRect&) override { CheckSrcOver(); }
+  void drawCircle(const DlPoint&, DlScalar) override { CheckSrcOver(); }
+  void drawRoundRect(const DlRoundRect&) override { CheckSrcOver(); }
+  void drawDiffRoundRect(const DlRoundRect&, const DlRoundRect&) override {
+    CheckSrcOver();
+  }
+  void drawRoundSuperellipse(const DlRoundSuperellipse&) override {
+    CheckSrcOver();
+  }
+  void drawPath(const DlPath&) override { CheckSrcOver(); }
+  void drawArc(const DlRect&, DlScalar, DlScalar, bool) override {
+    CheckSrcOver();
+  }
+  void drawPoints(DlPointMode, uint32_t, const DlPoint[]) override {
+    CheckSrcOver();
+  }
+  void drawImageNine(const sk_sp<DlImage>,
+                     const DlIRect&,
+                     const DlRect&,
+                     DlFilterMode,
+                     bool render_with_attributes) override {
+    if (render_with_attributes) {
+      CheckSrcOver();
+    }
+  }
+  void drawText(const std::shared_ptr<DlText>&, DlScalar, DlScalar) override {
+    CheckSrcOver();
+  }
+  void drawShadow(const DlPath&, DlColor, DlScalar, bool, DlScalar) override {}
+  void drawVertices(const std::shared_ptr<DlVertices>&, DlBlendMode) override {
+    failed_ = true;
+  }
+  void drawAtlas(const sk_sp<DlImage>,
+                 const DlRSTransform[],
+                 const DlRect[],
+                 const DlColor[],
+                 int,
+                 DlBlendMode,
+                 DlImageSampling,
+                 const DlRect*,
+                 bool) override {
+    failed_ = true;
+  }
+  void drawDisplayList(const sk_sp<DisplayList>, DlScalar) override {
+    failed_ = true;
+  }
+
+ private:
+  bool CoversBounds(const DlRect& rect) const {
+    return rect.GetLeft() <= bounds_.GetLeft() &&
+           rect.GetTop() <= bounds_.GetTop() &&
+           rect.GetRight() >= bounds_.GetRight() &&
+           rect.GetBottom() >= bounds_.GetBottom();
+  }
+
+  bool IsOpaqueSolidPaint() const {
+    return style_ == DlDrawStyle::kFill &&
+           (blend_ == DlBlendMode::kSrc || blend_ == DlBlendMode::kSrcOver) &&
+           color_.isOpaque() && !color_source_ && !color_filter_ &&
+           !image_filter_ && !mask_filter_ && !invert_;
+  }
+
+  bool IsOpaqueImagePaint(bool render_with_attributes) const {
+    return !render_with_attributes ||
+           ((blend_ == DlBlendMode::kSrc || blend_ == DlBlendMode::kSrcOver) &&
+            color_.isOpaque() && !color_filter_ && !image_filter_ &&
+            !mask_filter_ && !invert_);
+  }
+
+  void CheckSrcOver() {
+    if (blend_ != DlBlendMode::kSrcOver) {
+      failed_ = true;
+    }
+  }
+
+  DlRect bounds_;
+  std::vector<bool> stack_;
+  bool dirty_state_ = false;
+  bool covered_ = false;
+  bool failed_ = false;
+  DlDrawStyle style_ = DlDrawStyle::kFill;
+  DlColor color_ = DlColor::kBlack();
+  DlBlendMode blend_ = DlBlendMode::kSrcOver;
+  bool color_source_ = false;
+  bool color_filter_ = false;
+  bool image_filter_ = false;
+  bool mask_filter_ = false;
+  bool invert_ = false;
+};
+
+bool DisplayListProducesOpaqueSnapshot(const sk_sp<DisplayList>& display_list,
+                                       uint32_t width,
+                                       uint32_t height) {
+  if (!display_list || width == 0 || height == 0) {
+    return false;
+  }
+  PictureOpacityChecker checker(width, height);
+  display_list->Dispatch(checker);
+  return checker.IsOpaque();
+}
+
+}  // namespace
+
 static sk_sp<DlImage> MakeImpellerImage(
-    const std::shared_ptr<impeller::Texture>& texture) {
+    const std::shared_ptr<impeller::Texture>& texture,
+    bool is_opaque) {
   if (texture) {
-    return impeller::DlImageImpeller::Make(texture,
-                                           DlImage::OwningContext::kRaster);
+    return impeller::DlImageImpeller::Make(
+        texture, DlImage::OwningContext::kRaster,
+        /*is_external_texture=*/false, is_opaque);
   }
   return nullptr;
 }
@@ -262,13 +526,15 @@ Dart_Handle Picture::DoRasterizeToImage(const sk_sp<DisplayList>& display_list,
         }
         if (is_impeller_enabled) {
 #if IMPELLER_SUPPORTS_RENDERING
+          const bool is_opaque = DisplayListProducesOpaqueSnapshot(
+              snapshot_display_list, width, height);
           snapshot_delegate->MakeImpellerSnapshot(
               snapshot_display_list, picture_bounds,
-              [ui_task_runner,
-               ui_task](const std::shared_ptr<impeller::Texture>& texture) {
+              [ui_task_runner, ui_task,
+               is_opaque](const std::shared_ptr<impeller::Texture>& texture) {
                 fml::TaskRunner::RunNowOrPostTask(
-                    ui_task_runner, [ui_task, texture]() {
-                      ui_task(MakeImpellerImage(texture));
+                    ui_task_runner, [ui_task, texture, is_opaque]() {
+                      ui_task(MakeImpellerImage(texture, is_opaque));
                     });
               },
               SnapshotPixelFormat::kDontCare);

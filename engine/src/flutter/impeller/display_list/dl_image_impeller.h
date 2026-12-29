@@ -33,7 +33,8 @@ class DlImageImpeller : public flutter::DlImage {
   static sk_sp<DlImageImpeller> Make(
       std::shared_ptr<Texture> texture,
       OwningContext owning_context = OwningContext::kIO,
-      bool is_external_texture = false);
+      bool is_external_texture = false,
+      bool is_opaque = false);
 
   static sk_sp<DlImageImpeller> MakeFromYUVTextures(
       AiksContext* aiks_context,
@@ -46,7 +47,8 @@ class DlImageImpellerTexture final : public DlImageImpeller {
  public:
   DlImageImpellerTexture(std::shared_ptr<Texture> texture,
                          OwningContext owning_context,
-                         bool is_external_texture = false);
+                         bool is_external_texture = false,
+                         bool is_opaque = false);
 
   ~DlImageImpellerTexture() override;
 
@@ -69,6 +71,7 @@ class DlImageImpellerTexture final : public DlImageImpeller {
   std::shared_ptr<Texture> texture_;
   OwningContext owning_context_;
   bool is_external_texture_ = false;
+  bool is_opaque_ = false;
 
   DlImageImpellerTexture(const DlImageImpellerTexture&) = delete;
   DlImageImpellerTexture& operator=(const DlImageImpellerTexture&) = delete;

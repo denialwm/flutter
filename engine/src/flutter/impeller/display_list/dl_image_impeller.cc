@@ -11,12 +11,13 @@ namespace impeller {
 
 sk_sp<DlImageImpeller> DlImageImpeller::Make(std::shared_ptr<Texture> texture,
                                              OwningContext owning_context,
-                                             bool is_external_texture) {
+                                             bool is_external_texture,
+                                             bool is_opaque) {
   if (!texture) {
     return nullptr;
   }
   return sk_make_sp<DlImageImpellerTexture>(std::move(texture), owning_context,
-                                            is_external_texture);
+                                            is_external_texture, is_opaque);
 }
 
 sk_sp<DlImageImpeller> DlImageImpeller::MakeFromYUVTextures(
@@ -66,10 +67,12 @@ std::shared_ptr<Texture> DlImageImpeller::GetCachedTexture(
 
 DlImageImpellerTexture::DlImageImpellerTexture(std::shared_ptr<Texture> texture,
                                                OwningContext owning_context,
-                                               bool is_external_texture)
+                                               bool is_external_texture,
+                                               bool is_opaque)
     : texture_(std::move(texture)),
       owning_context_(owning_context),
-      is_external_texture_(is_external_texture) {}
+      is_external_texture_(is_external_texture),
+      is_opaque_(is_opaque) {}
 
 // |DlImage|
 DlImageImpellerTexture::~DlImageImpellerTexture() = default;
@@ -96,8 +99,7 @@ flutter::DlColorSpace DlImageImpellerTexture::GetColorSpace() const {
 
 // |DlImage|
 bool DlImageImpellerTexture::isOpaque() const {
-  // Impeller doesn't currently implement opaque alpha types.
-  return false;
+  return is_opaque_;
 }
 
 // |DlImage|
