@@ -207,6 +207,9 @@ class EmbedderExternalViewEmbedder final : public ExternalViewEmbedder {
     DlMatrix relative_matrix;
     DlScalar opacity = 1;
     std::vector<DenialBakedClip> baked;
+    std::shared_ptr<const DlImageFilter> image_filter;
+    DlMatrix image_filter_matrix;
+    std::optional<DlRect> image_filter_bounds;
   };
 
   // The retained picture group a slice drew, its target-from-anchor matrix,

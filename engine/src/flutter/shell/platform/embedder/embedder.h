@@ -2573,7 +2573,8 @@ typedef struct {
 } DenialFlutterDirectShape;
 
 typedef struct {
-  uint32_t mode;  // 0=image, 1=glyph_mask, 2=glyph_color, 3=glyph_blur
+  uint32_t mode;  // bits 0..1: 0=image, 1=glyph_mask, 2=glyph_color,
+                  // 3=glyph_blur; bit 2: swap_uv (quarter-turn rotation)
   uint32_t image_idx;
   uint32_t nearest;
   uint32_t strict;

@@ -1225,5 +1225,126 @@ TEST(EmbedderSurfaceVulkanImpellerTest, DirectDrawKeepsTheClipADrawCrosses) {
   EXPECT_FALSE(shifts(201, 199.5));
 }
 
+TEST(EmbedderSurfaceVulkanImpellerTest, DirectDrawCapturesOrthogonalRotations) {
+  auto host_context = impeller::testing::MockVulkanContextBuilder().Build();
+  ASSERT_TRUE(host_context && host_context->IsValid());
+  auto surface = MakeMockVulkanImpellerSurface(
+      host_context, MakeMockDispatchTable(), MakeDummyExternalViewEmbedder(),
+      "", /*is_persistent_cache_read_only=*/true);
+  ASSERT_TRUE(IsSurfaceValid(surface));
+  auto impeller_context = surface->CreateImpellerContext();
+  ASSERT_TRUE(impeller_context);
+  impeller::ContentContext content_context(impeller_context, nullptr);
+  ASSERT_TRUE(content_context.IsValid());
+
+  const DlRect frame = DlRect::MakeWH(2944, 1840);
+  DlPaint paint;
+  paint.setColor(DlColor::kWhite());
+
+  // 90-degree CCW output transform: local (x, y) -> scene (y, 1840 - x),
+  // scaled by 2x (matching a portrait logical output on a landscape panel).
+  // Column-major: col 0 = (0, -2), col 1 = (2, 0), col 3 = (0, 1840).
+  const DlMatrix rot90_ccw(0.0f, -2.0f, 0.0f, 0.0f, 2.0f, 0.0f, 0.0f, 0.0f,
+                           0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1840.0f, 0.0f, 1.0f);
+  // 180-degree rotation: local (x, y) -> scene (2944 - 2x, 1840 - 2y).
+  const DlMatrix rot180(-2.0f, 0.0f, 0.0f, 0.0f, 0.0f, -2.0f, 0.0f, 0.0f, 0.0f,
+                        0.0f, 1.0f, 0.0f, 2944.0f, 1840.0f, 0.0f, 1.0f);
+  // 270-degree CCW (90 CW): local (x, y) -> scene (2944 - 2y, 2x).
+  const DlMatrix rot270(0.0f, 2.0f, 0.0f, 0.0f, -2.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                        0.0f, 1.0f, 0.0f, 2944.0f, 0.0f, 0.0f, 1.0f);
+
+  // Asymmetric corner radii verify exact corner permutation and (rx, ry) swap.
+  DlRoundingRadii radii;
+  radii.top_left = DlSize(2.0f, 3.0f);
+  radii.top_right = DlSize(4.0f, 5.0f);
+  radii.bottom_right = DlSize(6.0f, 7.0f);
+  radii.bottom_left = DlSize(8.0f, 9.0f);
+  const DlRoundRect local_rr =
+      DlRoundRect::MakeRectRadii(DlRect::MakeXYWH(10, 20, 100, 50), radii);
+
+  // 1. 90-degree CCW: local TR -> scene TL, BR -> TR, BL -> BR, TL -> BL,
+  //    and (rx, ry) swap to (height * 2, width * 2).
+  {
+    DisplayListBuilder builder;
+    builder.Transform(rot90_ccw);
+    builder.ClipRect(DlRect::MakeXYWH(0, 0, 920, 1472));
+    builder.DrawRoundRect(local_rr, paint);
+    EmbedderExternalViewEmbedder::DenialDirectSlice out;
+    const char* fail = nullptr;
+    ASSERT_TRUE(
+        EmbedderExternalViewEmbedder::DenialTryCaptureDirectSliceForTesting(
+            content_context, impeller_context, builder.Build(), frame, out,
+            &fail))
+        << "rot90_ccw failed: " << (fail ? fail : "");
+    ASSERT_EQ(out.shapes.size(), 1u);
+    const auto& s = out.shapes[0];
+    EXPECT_FLOAT_EQ(s.rect[0], 40.0f);    // 2 * 20
+    EXPECT_FLOAT_EQ(s.rect[1], 1620.0f);  // 1840 - 2 * 110
+    EXPECT_FLOAT_EQ(s.rect[2], 140.0f);   // 2 * 70
+    EXPECT_FLOAT_EQ(s.rect[3], 1820.0f);  // 1840 - 2 * 10
+    // Scene TL <- local TR (4, 5) swapped & *2 -> (10, 8)
+    EXPECT_FLOAT_EQ(s.radii[0], 10.0f);
+    EXPECT_FLOAT_EQ(s.radii[1], 8.0f);
+    // Scene TR <- local BR (6, 7) swapped & *2 -> (14, 12)
+    EXPECT_FLOAT_EQ(s.radii[2], 14.0f);
+    EXPECT_FLOAT_EQ(s.radii[3], 12.0f);
+    // Scene BR <- local BL (8, 9) swapped & *2 -> (18, 16)
+    EXPECT_FLOAT_EQ(s.radii[4], 18.0f);
+    EXPECT_FLOAT_EQ(s.radii[5], 16.0f);
+    // Scene BL <- local TL (2, 3) swapped & *2 -> (6, 4)
+    EXPECT_FLOAT_EQ(s.radii[6], 6.0f);
+    EXPECT_FLOAT_EQ(s.radii[7], 4.0f);
+  }
+
+  // 2. 180-degree: local BR -> scene TL, BL -> TR, TL -> BR, TR -> BL.
+  {
+    DisplayListBuilder builder;
+    builder.Transform(rot180);
+    builder.DrawRoundRect(local_rr, paint);
+    EmbedderExternalViewEmbedder::DenialDirectSlice out;
+    const char* fail = nullptr;
+    ASSERT_TRUE(
+        EmbedderExternalViewEmbedder::DenialTryCaptureDirectSliceForTesting(
+            content_context, impeller_context, builder.Build(), frame, out,
+            &fail))
+        << "rot180 failed: " << (fail ? fail : "");
+    ASSERT_EQ(out.shapes.size(), 1u);
+    const auto& s = out.shapes[0];
+    EXPECT_FLOAT_EQ(s.radii[0], 12.0f);  // local BR.w * 2
+    EXPECT_FLOAT_EQ(s.radii[1], 14.0f);  // local BR.h * 2
+    EXPECT_FLOAT_EQ(s.radii[2], 16.0f);  // local BL.w * 2
+    EXPECT_FLOAT_EQ(s.radii[3], 18.0f);  // local BL.h * 2
+    EXPECT_FLOAT_EQ(s.radii[4], 4.0f);   // local TL.w * 2
+    EXPECT_FLOAT_EQ(s.radii[5], 6.0f);   // local TL.h * 2
+    EXPECT_FLOAT_EQ(s.radii[6], 8.0f);   // local TR.w * 2
+    EXPECT_FLOAT_EQ(s.radii[7], 10.0f);  // local TR.h * 2
+  }
+
+  // 3. 270-degree CCW (90 CW): local BL -> scene TL, TL -> TR, TR -> BR, BR ->
+  // BL.
+  {
+    DisplayListBuilder builder;
+    builder.Transform(rot270);
+    builder.DrawRoundRect(local_rr, paint);
+    EmbedderExternalViewEmbedder::DenialDirectSlice out;
+    const char* fail = nullptr;
+    ASSERT_TRUE(
+        EmbedderExternalViewEmbedder::DenialTryCaptureDirectSliceForTesting(
+            content_context, impeller_context, builder.Build(), frame, out,
+            &fail))
+        << "rot270 failed: " << (fail ? fail : "");
+    ASSERT_EQ(out.shapes.size(), 1u);
+    const auto& s = out.shapes[0];
+    EXPECT_FLOAT_EQ(s.radii[0], 18.0f);  // local BL.h * 2
+    EXPECT_FLOAT_EQ(s.radii[1], 16.0f);  // local BL.w * 2
+    EXPECT_FLOAT_EQ(s.radii[2], 6.0f);   // local TL.h * 2
+    EXPECT_FLOAT_EQ(s.radii[3], 4.0f);   // local TL.w * 2
+    EXPECT_FLOAT_EQ(s.radii[4], 10.0f);  // local TR.h * 2
+    EXPECT_FLOAT_EQ(s.radii[5], 8.0f);   // local TR.w * 2
+    EXPECT_FLOAT_EQ(s.radii[6], 14.0f);  // local BR.h * 2
+    EXPECT_FLOAT_EQ(s.radii[7], 12.0f);  // local BR.w * 2
+  }
+}
+
 }  // namespace testing
 }  // namespace flutter

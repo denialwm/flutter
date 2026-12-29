@@ -697,6 +697,75 @@ bool DenialRectNearInt(const DlRect& r, DlScalar eps = 1.0f / 64.0f) {
          near(r.GetBottom());
 }
 
+// Orthogonal axis-aligned 2D transform (0/90/180/270-degree rotation plus
+// positive per-axis scale, and optional reflection when permitted).
+struct DenialOrtho2D {
+  bool swapped = false;
+  bool flip_x = false;
+  bool flip_y = false;
+  float sx = 1.0f;  // positive scene-X scale (|m[0]| or |m[4]|)
+  float sy = 1.0f;  // positive scene-Y scale (|m[5]| or |m[1]|)
+
+  bool SameOrientation(const DenialOrtho2D& other) const {
+    return swapped == other.swapped && flip_x == other.flip_x &&
+           flip_y == other.flip_y;
+  }
+};
+
+std::optional<DenialOrtho2D> DenialClassifyOrtho2D(
+    const DlMatrix& m,
+    bool allow_reflection = false) {
+  if (m.m[2] != 0.0f || m.m[3] != 0.0f || m.m[6] != 0.0f || m.m[7] != 0.0f ||
+      m.m[8] != 0.0f || m.m[9] != 0.0f || m.m[11] != 0.0f || m.m[15] != 1.0f ||
+      !std::isfinite(m.m[0]) || !std::isfinite(m.m[1]) ||
+      !std::isfinite(m.m[4]) || !std::isfinite(m.m[5]) ||
+      !std::isfinite(m.m[10]) || !std::isfinite(m.m[12]) ||
+      !std::isfinite(m.m[13])) {
+    return std::nullopt;
+  }
+  constexpr float kMinScale = 1e-6f;
+  constexpr float kZeroTol = 1e-6f;
+  const float a0 = std::abs(m.m[0]);
+  const float a1 = std::abs(m.m[1]);
+  const float a4 = std::abs(m.m[4]);
+  const float a5 = std::abs(m.m[5]);
+  const float diag_max = std::max(a0, a5);
+  if (a0 > kMinScale && a5 > kMinScale && a1 <= kZeroTol * diag_max &&
+      a4 <= kZeroTol * diag_max) {
+    if (!allow_reflection && (m.m[0] * m.m[5] <= 0.0f)) {
+      return std::nullopt;
+    }
+    return DenialOrtho2D{.swapped = false,
+                         .flip_x = m.m[0] < 0.0f,
+                         .flip_y = m.m[5] < 0.0f,
+                         .sx = a0,
+                         .sy = a5};
+  }
+  const float off_max = std::max(a1, a4);
+  if (a1 > kMinScale && a4 > kMinScale && a0 <= kZeroTol * off_max &&
+      a5 <= kZeroTol * off_max) {
+    if (!allow_reflection && (m.m[1] * m.m[4] >= 0.0f)) {
+      return std::nullopt;
+    }
+    return DenialOrtho2D{.swapped = true,
+                         .flip_x = m.m[4] < 0.0f,
+                         .flip_y = m.m[1] < 0.0f,
+                         .sx = a4,
+                         .sy = a1};
+  }
+  return std::nullopt;
+}
+
+DlMatrix DenialMakeOrthoScale(const DenialOrtho2D& o, DlScalar scale) {
+  const DlScalar sx = o.flip_x ? -scale : scale;
+  const DlScalar sy = o.flip_y ? -scale : scale;
+  if (!o.swapped) {
+    return DlMatrix::MakeScale({sx, sy, 1});
+  }
+  return DlMatrix(0.0f, sy, 0.0f, 0.0f, sx, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f,
+                  0.0f, 0.0f, 0.0f, 0.0f, 1.0f);
+}
+
 }  // namespace
 #endif  // IMPELLER_SUPPORTS_RENDERING
 
@@ -791,6 +860,7 @@ class DenialDirectSliceCapture final : public DenialRejectDrawsReceiver,
   void setDrawStyle(DlDrawStyle style) override { paint_.style = style; }
   void setColor(DlColor color) override { paint_.color = color; }
   void setStrokeWidth(DlScalar width) override { paint_.stroke_width = width; }
+  void setStrokeCap(DlStrokeCap cap) override { paint_.stroke_cap = cap; }
   void setColorSource(const DlColorSource* source) override {
     paint_.linear_grad = nullptr;
     paint_.other_color_source = false;
@@ -971,7 +1041,7 @@ class DenialDirectSliceCapture final : public DenialRejectDrawsReceiver,
         return;
       }
       const float sigma = SceneBlurSigma();
-      if (sigma <= 0.0f || sigma > 24.0f) {
+      if (sigma <= 0.0f || sigma > 128.0f) {
         Fail("rrect-blur-sigma");
         return;
       }
@@ -1004,7 +1074,8 @@ class DenialDirectSliceCapture final : public DenialRejectDrawsReceiver,
         Fail("rrect-blur-nonuniform");
         return;
       }
-      const float pad = std::ceil(sigma * 3.0f) + 1.0f;
+      const float pad_scalar = std::min(3.5f, (1.0f / 47.6f) * sigma + 2.5f);
+      const float pad = std::ceil(sigma * pad_scalar) + 1.0f;
       DenialFlutterDirectShape s = {};
       std::fill(std::begin(s.radii), std::end(s.radii), 0.5f * (rx + ry));
       s.blur_sigma = sigma;
@@ -1039,15 +1110,14 @@ class DenialDirectSliceCapture final : public DenialRejectDrawsReceiver,
     if (radius <= 0.0f || !BeginDraw("drawCircle-xform")) {
       return;
     }
-    const float sx = state_.matrix.m[0];
-    const float sy = state_.matrix.m[5];
-    if (std::abs(sx - sy) > 1e-3f) {
+    const DenialOrtho2D ortho = *DenialClassifyOrtho2D(state_.matrix);
+    if (std::abs(ortho.sx - ortho.sy) > 1e-3f) {
       drawOval(DlRect::MakeLTRB(center.x - radius, center.y - radius,
                                 center.x + radius, center.y + radius));
       return;
     }
     const DlPoint c = state_.matrix * center;
-    const float r = radius * sx;
+    const float r = radius * ortho.sx;
     EmitStrokedEllipse(/*kind=*/2,
                        DlRect::MakeLTRB(c.x - r, c.y - r, c.x + r, c.y + r),
                        "circle-effect", "circle-hairline",
@@ -1060,6 +1130,199 @@ class DenialDirectSliceCapture final : public DenialRejectDrawsReceiver,
     }
     EmitStrokedEllipse(/*kind=*/3, MapRect(bounds), "oval-effect",
                        "oval-hairline", "oval-stroke-aniso", "oval-style");
+  }
+
+  void drawArc(const DlRect& oval_bounds,
+               DlScalar start_degrees,
+               DlScalar sweep_degrees,
+               bool use_center) override {
+    if (!BeginDraw("drawArc-xform")) {
+      return;
+    }
+    if (paint_.has_blur_mask || paint_.linear_grad != nullptr) {
+      Fail("drawArc-effect");
+      return;
+    }
+    if (oval_bounds.IsEmpty() || !std::isfinite(start_degrees) ||
+        !std::isfinite(sweep_degrees) || std::abs(sweep_degrees) <= 1e-4f) {
+      return;
+    }
+    if (std::abs(sweep_degrees) >= 360.0f &&
+        (paint_.style == DlDrawStyle::kFill || !use_center)) {
+      EmitStrokedEllipse(/*kind=*/3, MapRect(oval_bounds), "drawArc-effect",
+                         "drawArc-hairline", "drawArc-aniso", "drawArc-style");
+      return;
+    }
+    const float cx = 0.5f * (oval_bounds.GetLeft() + oval_bounds.GetRight());
+    const float cy = 0.5f * (oval_bounds.GetTop() + oval_bounds.GetBottom());
+    const float rx = 0.5f * oval_bounds.GetWidth();
+    const float ry = 0.5f * oval_bounds.GetHeight();
+    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+    const float a0 = start_degrees * kDegToRad;
+    const float sweep_rad = sweep_degrees * kDegToRad;
+    const float a1 = a0 + sweep_rad;
+
+    std::vector<DlPoint> poly;
+    if (paint_.style == DlDrawStyle::kStroke) {
+      if (use_center) {
+        Fail("drawArc-wedge-stroke");
+        return;
+      }
+      float stroke_w = 0.0f;
+      if (!ResolveStrokeWidth(stroke_w, "drawArc-hairline", "drawArc-aniso",
+                              "drawArc-style")) {
+        return;
+      }
+      const DenialOrtho2D ortho = *DenialClassifyOrtho2D(state_.matrix);
+      const float half_w = 0.5f * paint_.stroke_width;
+      const float outer_rx = rx + half_w;
+      const float outer_ry = ry + half_w;
+      const float inner_rx = std::max(0.0f, rx - half_w);
+      const float inner_ry = std::max(0.0f, ry - half_w);
+      const float max_px_r = std::max(outer_rx, outer_ry) * ortho.sx;
+      const int steps = std::clamp(
+          static_cast<int>(std::ceil(std::abs(sweep_rad) * max_px_r / 2.0f)), 6,
+          64);
+
+      auto ellipse_pt = [&](float rad_x, float rad_y, float a) -> DlPoint {
+        return DlPoint(cx + rad_x * std::cos(a), cy + rad_y * std::sin(a));
+      };
+      auto push_cap = [&](float a, float dir) {
+        // Tangent along travel direction `dir` (+1 at end, -1 at start).
+        const float tx = -rx * std::sin(a) * dir;
+        const float ty = ry * std::cos(a) * dir;
+        const float tlen = std::hypot(tx, ty);
+        if (tlen <= 1e-6f) {
+          return;
+        }
+        const float ux = tx / tlen;
+        const float uy = ty / tlen;
+        if (paint_.stroke_cap == DlStrokeCap::kSquare) {
+          const DlPoint p_out = ellipse_pt(outer_rx, outer_ry, a);
+          const DlPoint p_in = ellipse_pt(inner_rx, inner_ry, a);
+          if (dir > 0.0f) {
+            poly.push_back(
+                DlPoint(p_out.x + ux * half_w, p_out.y + uy * half_w));
+            poly.push_back(DlPoint(p_in.x + ux * half_w, p_in.y + uy * half_w));
+          } else {
+            poly.push_back(DlPoint(p_in.x + ux * half_w, p_in.y + uy * half_w));
+            poly.push_back(
+                DlPoint(p_out.x + ux * half_w, p_out.y + uy * half_w));
+          }
+        } else if (paint_.stroke_cap == DlStrokeCap::kRound) {
+          const DlPoint mid = ellipse_pt(rx, ry, a);
+          const DlPoint p_out = ellipse_pt(outer_rx, outer_ry, a);
+          const float nx = p_out.x - mid.x;
+          const float ny = p_out.y - mid.y;
+          const float nlen = std::hypot(nx, ny);
+          if (nlen <= 1e-6f) {
+            return;
+          }
+          const float onx = nx / nlen;
+          const float ony = ny / nlen;
+          constexpr int kCapSegs = 6;
+          for (int k = 1; k < kCapSegs; ++k) {
+            const float phi =
+                3.14159265358979323846f * static_cast<float>(k) / kCapSegs;
+            const float c = std::cos(phi);
+            const float s = std::sin(phi);
+            // At end (dir > 0): sweep from +normal through +tangent to -normal.
+            // At start (dir < 0): sweep from -normal through +tangent to
+            // +normal.
+            const float n_coeff = (dir > 0.0f) ? c : -c;
+            poly.push_back(DlPoint(mid.x + half_w * (n_coeff * onx + s * ux),
+                                   mid.y + half_w * (n_coeff * ony + s * uy)));
+          }
+        }
+      };
+
+      const float dir_sign = sweep_rad >= 0.0f ? 1.0f : -1.0f;
+      poly.reserve(static_cast<size_t>(2 * (steps + 1) + 16));
+      for (int i = 0; i <= steps; ++i) {
+        const float a = a0 + sweep_rad * (static_cast<float>(i) / steps);
+        poly.push_back(ellipse_pt(outer_rx, outer_ry, a));
+      }
+      push_cap(a1, dir_sign);
+      if (inner_rx > 0.0f || inner_ry > 0.0f) {
+        for (int i = steps; i >= 0; --i) {
+          const float a = a0 + sweep_rad * (static_cast<float>(i) / steps);
+          poly.push_back(ellipse_pt(inner_rx, inner_ry, a));
+        }
+      } else {
+        poly.push_back(DlPoint(cx, cy));
+      }
+      push_cap(a0, -dir_sign);
+    } else if (paint_.style == DlDrawStyle::kFill) {
+      const float max_scale = state_.matrix.GetMaxBasisLengthXY();
+      const float max_px_r = std::max(rx, ry) * max_scale;
+      const int steps = std::clamp(
+          static_cast<int>(std::ceil(std::abs(sweep_rad) * max_px_r / 2.0f)), 6,
+          64);
+      poly.reserve(static_cast<size_t>(steps + 2));
+      if (use_center) {
+        poly.push_back(DlPoint(cx, cy));
+      }
+      for (int i = 0; i <= steps; ++i) {
+        const float a = a0 + sweep_rad * (static_cast<float>(i) / steps);
+        poly.push_back(DlPoint(cx + rx * std::cos(a), cy + ry * std::sin(a)));
+      }
+    } else {
+      Fail("drawArc-style");
+      return;
+    }
+
+    if (poly.size() < 3) {
+      return;
+    }
+    const uint32_t edge_first = static_cast<uint32_t>(out_.edges.size());
+    float min_x = std::numeric_limits<float>::infinity();
+    float min_y = std::numeric_limits<float>::infinity();
+    float max_x = -std::numeric_limits<float>::infinity();
+    float max_y = -std::numeric_limits<float>::infinity();
+    auto map_pt = [&](const DlPoint& p) -> DlPoint {
+      const DlPoint m = state_.matrix * p;
+      min_x = std::min(min_x, m.x);
+      min_y = std::min(min_y, m.y);
+      max_x = std::max(max_x, m.x);
+      max_y = std::max(max_y, m.y);
+      return m;
+    };
+    DlPoint first_m = map_pt(poly[0]);
+    DlPoint prev_m = first_m;
+    for (size_t i = 1; i < poly.size(); ++i) {
+      const DlPoint cur_m = map_pt(poly[i]);
+      if (std::abs(cur_m.x - prev_m.x) > 1e-4f ||
+          std::abs(cur_m.y - prev_m.y) > 1e-4f) {
+        out_.edges.push_back({prev_m.x, prev_m.y, cur_m.x, cur_m.y});
+        prev_m = cur_m;
+      }
+    }
+    if (std::abs(first_m.x - prev_m.x) > 1e-4f ||
+        std::abs(first_m.y - prev_m.y) > 1e-4f) {
+      out_.edges.push_back({prev_m.x, prev_m.y, first_m.x, first_m.y});
+    }
+    const uint32_t edge_count =
+        static_cast<uint32_t>(out_.edges.size()) - edge_first;
+    if (edge_count < 3) {
+      out_.edges.resize(edge_first);
+      return;
+    }
+    if (edge_count > 512) {
+      out_.edges.resize(edge_first);
+      Fail("drawArc-edges");
+      return;
+    }
+    const DlRect mapped =
+        DlRect::MakeLTRB(min_x, min_y, max_x, max_y).Expand(1.0f);
+    if (mapped.IsEmpty()) {
+      out_.edges.resize(edge_first);
+      return;
+    }
+    DenialFlutterDirectShape s = {};
+    s.even_odd = 0u;
+    s.edge_first = edge_first;
+    s.edge_count = edge_count;
+    EmitShape(s, /*kind=*/5, mapped, mapped, paint_.aa);
   }
 
   void drawPath(const DlPath& path) override {
@@ -1152,16 +1415,21 @@ class DenialDirectSliceCapture final : public DenialRejectDrawsReceiver,
     if (!RecordGroupRect(mapped)) {
       return;
     }
+    const DenialOrtho2D ortho = *DenialClassifyOrtho2D(state_.matrix);
+    const DlPoint v0 = state_.matrix * dst.GetLeftTop();
+    const DlPoint v1 = state_.matrix * dst.GetRightBottom();
     const auto [clip_first, clip_count] = EmitClips(mapped);
     DenialFlutterDirectTexQuad q = {};
-    q.mode = 0;
+    q.mode = ortho.swapped ? 4u : 0u;
     q.image_idx = *image_idx;
     q.nearest = (sampling == DlImageSampling::kNearestNeighbor) ? 1u : 0u;
     q.strict = (constraint == DlSrcRectConstraint::kStrict) ? 1u : 0u;
     q.clip_first = clip_first;
     q.clip_count = clip_count;
+    // Unused by mode 0 glyphs; carries source opacity guarantee for Stagecraft.
+    q.use_alpha_channel = image->isOpaque() ? 1u : 0u;
     WriteRect(q.dst, mapped);
-    WriteRect(q.src, src);
+    WriteOrientedSrc(q.src, src, v0, v1, ortho.swapped);
     q.rgba[0] = 1.0f;
     q.rgba[1] = 1.0f;
     q.rgba[2] = 1.0f;
@@ -1192,8 +1460,12 @@ class DenialDirectSliceCapture final : public DenialRejectDrawsReceiver,
       return;
     }
     const float max_scale = state_.matrix.GetMaxBasisLengthXY();
+    // Allow giant display text (such as mobile lock-screen clocks at 2x-3x DPR,
+    // ~260-380px) into Impeller's 4096-wide R8 glyph atlas so it draws as a
+    // handful of cheap TexQuads instead of falling back to an offscreen slice
+    // or expensive high-edge-count path ray casting.
     for (const impeller::TextRun& run : frame->GetRuns()) {
-      if (run.GetFont().GetMetrics().point_size * max_scale > 250.0f) {
+      if (run.GetFont().GetMetrics().point_size * max_scale > 512.0f) {
         Fail("drawText-huge");
         return;
       }
@@ -1261,6 +1533,7 @@ class DenialDirectSliceCapture final : public DenialRejectDrawsReceiver,
     DlDrawStyle style = DlDrawStyle::kFill;
     DlColor color = DlColor::kBlack();
     DlScalar stroke_width = 0.0f;
+    DlStrokeCap stroke_cap = DlStrokeCap::kButt;
     DlBlendMode blend = DlBlendMode::kSrcOver;
     const DlLinearGradientColorSource* linear_grad = nullptr;
     bool other_color_source = false;
@@ -1307,17 +1580,52 @@ class DenialDirectSliceCapture final : public DenialRejectDrawsReceiver,
     out[3] = r.GetBottom();
   }
 
+  static void WriteOrientedSrc(float out[4],
+                               const DlRect& src,
+                               const DlPoint& v0,
+                               const DlPoint& v1,
+                               bool swap_uv) {
+    if (!swap_uv) {
+      out[0] = (v0.x <= v1.x) ? src.GetLeft() : src.GetRight();
+      out[2] = (v0.x <= v1.x) ? src.GetRight() : src.GetLeft();
+      out[1] = (v0.y <= v1.y) ? src.GetTop() : src.GetBottom();
+      out[3] = (v0.y <= v1.y) ? src.GetBottom() : src.GetTop();
+    } else {
+      out[0] = (v0.y <= v1.y) ? src.GetLeft() : src.GetRight();
+      out[2] = (v0.y <= v1.y) ? src.GetRight() : src.GetLeft();
+      out[1] = (v0.x <= v1.x) ? src.GetTop() : src.GetBottom();
+      out[3] = (v0.x <= v1.x) ? src.GetBottom() : src.GetTop();
+    }
+  }
+
   void WriteRadii(float out[8], const DlRoundingRadii& r) const {
-    const float sx = state_.matrix.m[0];
-    const float sy = state_.matrix.m[5];
-    out[0] = r.top_left.width * sx;
-    out[1] = r.top_left.height * sy;
-    out[2] = r.top_right.width * sx;
-    out[3] = r.top_right.height * sy;
-    out[4] = r.bottom_right.width * sx;
-    out[5] = r.bottom_right.height * sy;
-    out[6] = r.bottom_left.width * sx;
-    out[7] = r.bottom_left.height * sy;
+    const DenialOrtho2D ortho = *DenialClassifyOrtho2D(state_.matrix);
+    const auto local_corner = [&](bool local_right, bool local_bottom) {
+      if (!local_bottom) {
+        return local_right ? r.top_right : r.top_left;
+      }
+      return local_right ? r.bottom_right : r.bottom_left;
+    };
+    constexpr std::pair<bool, bool> kSceneCorners[4] = {
+        {false, false},  // TL
+        {true, false},   // TR
+        {true, true},    // BR
+        {false, true},   // BL
+    };
+    for (int i = 0; i < 4; ++i) {
+      const auto [scene_right, scene_bottom] = kSceneCorners[i];
+      if (!ortho.swapped) {
+        const auto c = local_corner(scene_right ^ ortho.flip_x,
+                                    scene_bottom ^ ortho.flip_y);
+        out[i * 2] = c.width * ortho.sx;
+        out[i * 2 + 1] = c.height * ortho.sy;
+      } else {
+        const auto c = local_corner(scene_bottom ^ ortho.flip_y,
+                                    scene_right ^ ortho.flip_x);
+        out[i * 2] = c.height * ortho.sx;
+        out[i * 2 + 1] = c.width * ortho.sy;
+      }
+    }
   }
 
   void Fail(const char* reason) {
@@ -1337,18 +1645,24 @@ class DenialDirectSliceCapture final : public DenialRejectDrawsReceiver,
 
   bool HasZeroAxisScale() const {
     const DlMatrix& m = state_.matrix;
-    return m.m[1] == 0.0f && m.m[2] == 0.0f && m.m[3] == 0.0f &&
-           m.m[4] == 0.0f && m.m[6] == 0.0f && m.m[7] == 0.0f &&
-           m.m[8] == 0.0f && m.m[9] == 0.0f && std::isfinite(m.m[10]) &&
-           m.m[11] == 0.0f && m.m[15] == 1.0f && std::isfinite(m.m[0]) &&
-           std::isfinite(m.m[5]) && std::isfinite(m.m[12]) &&
-           std::isfinite(m.m[13]) && m.m[0] >= 0.0f && m.m[5] >= 0.0f &&
-           (m.m[0] == 0.0f || m.m[5] == 0.0f);
+    if (m.m[2] != 0.0f || m.m[3] != 0.0f || m.m[6] != 0.0f || m.m[7] != 0.0f ||
+        m.m[8] != 0.0f || m.m[9] != 0.0f || !std::isfinite(m.m[10]) ||
+        m.m[11] != 0.0f || m.m[15] != 1.0f || !std::isfinite(m.m[0]) ||
+        !std::isfinite(m.m[1]) || !std::isfinite(m.m[4]) ||
+        !std::isfinite(m.m[5]) || !std::isfinite(m.m[12]) ||
+        !std::isfinite(m.m[13])) {
+      return false;
+    }
+    if (m.m[1] == 0.0f && m.m[4] == 0.0f) {
+      return m.m[0] >= 0.0f && m.m[5] >= 0.0f &&
+             (m.m[0] == 0.0f || m.m[5] == 0.0f);
+    }
+    return m.m[0] == 0.0f && m.m[5] == 0.0f &&
+           (m.m[1] == 0.0f || m.m[4] == 0.0f);
   }
 
   bool CheckAxisScale(const char* reason) {
-    if (!state_.matrix.IsTranslationScaleOnly() || state_.matrix.m[0] <= 0.0f ||
-        state_.matrix.m[5] <= 0.0f) {
+    if (!DenialClassifyOrtho2D(state_.matrix).has_value()) {
       Fail(reason);
       return false;
     }
@@ -1466,13 +1780,12 @@ class DenialDirectSliceCapture final : public DenialRejectDrawsReceiver,
       Fail(hairline_reason);
       return false;
     }
-    const float sx = state_.matrix.m[0];
-    const float sy = state_.matrix.m[5];
-    if (std::abs(sx - sy) > 1e-3f) {
+    const DenialOrtho2D ortho = *DenialClassifyOrtho2D(state_.matrix);
+    if (std::abs(ortho.sx - ortho.sy) > 1e-3f) {
       Fail(aniso_reason);
       return false;
     }
-    stroke_w = paint_.stroke_width * sx;
+    stroke_w = paint_.stroke_width * ortho.sx;
     return true;
   }
 
@@ -1789,6 +2102,8 @@ class DenialDirectSliceCapture final : public DenialRejectDrawsReceiver,
       const uint32_t img_idx = is_color ? color_img_idx : alpha_img_idx;
       const impeller::Matrix frame_transform =
           pt.matrix * impeller::Matrix::MakeTranslation({pt.x, pt.y, 0});
+      const DenialOrtho2D ortho = *DenialClassifyOrtho2D(pt.matrix);
+      const bool upright = !ortho.swapped && !ortho.flip_x && !ortho.flip_y;
       const impeller::Rational rounded_scale =
           impeller::TextFrame::RoundScaledFontSize(
               frame_transform.GetMaxBasisLengthXY());
@@ -1807,7 +2122,11 @@ class DenialDirectSliceCapture final : public DenialRejectDrawsReceiver,
       const float sy = frame_transform.GetBasisY().GetLength();
       const float ratio =
           (sx > sy) ? sx / std::max(sy, 0.001f) : sy / std::max(sx, 0.001f);
-      const bool nearest = (pt.blur_sigma <= 0.0f) && (ratio <= 1.15f);
+      // Match Impeller TextContents: upright text uses nearest when isotropic;
+      // rotated text uses linear sampling so unrounded rotated glyphs stay
+      // smooth without snapping artifacts.
+      const bool nearest =
+          upright && (pt.blur_sigma <= 0.0f) && (ratio <= 1.15f);
       const bool gamma_correct =
           !is_color && pt.blur_sigma <= 0.0f &&
           pt.frame->GetEnableGammaCorrection().value_or(true);
@@ -1844,20 +2163,9 @@ class DenialDirectSliceCapture final : public DenialRejectDrawsReceiver,
             continue;
           }
           const impeller::FrameBounds& fb = *maybe_fb;
-          const impeller::Point unrounded =
-              unscaled_basis * fb.glyph_bounds.GetLeftTop() +
-              (basis_transform * gp.position);
-          const impeller::Point origin =
-              (screen_offset + unrounded + subpixel_adj).Floor();
-          const impeller::Point p0 = origin.Round();
-          const impeller::Point p1 =
-              (origin + unscaled_basis *
-                            impeller::Point(fb.glyph_bounds.GetSize().width,
-                                            fb.glyph_bounds.GetSize().height))
-                  .Round();
-
           DenialFlutterDirectTexQuad q = {};
-          q.mode = pt.blur_sigma > 0.0f ? 3u : (is_color ? 2u : 1u);
+          q.mode = (pt.blur_sigma > 0.0f ? 3u : (is_color ? 2u : 1u)) |
+                   (ortho.swapped ? 4u : 0u);
           q.image_idx = img_idx;
           q.nearest = nearest ? 1u : 0u;
           q.strict = 1u;
@@ -1865,11 +2173,37 @@ class DenialDirectSliceCapture final : public DenialRejectDrawsReceiver,
           q.clip_count = pt.clip_count;
           q.use_alpha_channel = is_color ? 0u : alpha_use_alpha_ch;
           q.gamma_correct = gamma_correct ? 1u : 0u;
-          q.dst[0] = p0.x;
-          q.dst[1] = p0.y;
-          q.dst[2] = p1.x;
-          q.dst[3] = p1.y;
-          WriteRect(q.src, fb.atlas_bounds);
+          if (upright) {
+            const impeller::Point unrounded =
+                unscaled_basis * fb.glyph_bounds.GetLeftTop() +
+                (basis_transform * gp.position);
+            const impeller::Point origin =
+                (screen_offset + unrounded + subpixel_adj).Floor();
+            const impeller::Point p0 = origin.Round();
+            const impeller::Point p1 =
+                (origin + unscaled_basis *
+                              impeller::Point(fb.glyph_bounds.GetSize().width,
+                                              fb.glyph_bounds.GetSize().height))
+                    .Round();
+            q.dst[0] = p0.x;
+            q.dst[1] = p0.y;
+            q.dst[2] = p1.x;
+            q.dst[3] = p1.y;
+            WriteRect(q.src, fb.atlas_bounds);
+          } else {
+            const impeller::Rect scaled_bounds =
+                fb.glyph_bounds.Scale(inv_rounded_scale);
+            const impeller::Point v0 =
+                frame_transform * (gp.position + scaled_bounds.GetLeftTop());
+            const impeller::Point v1 =
+                frame_transform *
+                (gp.position + scaled_bounds.GetRightBottom());
+            q.dst[0] = std::min(v0.x, v1.x);
+            q.dst[1] = std::min(v0.y, v1.y);
+            q.dst[2] = std::max(v0.x, v1.x);
+            q.dst[3] = std::max(v0.y, v1.y);
+            WriteOrientedSrc(q.src, fb.atlas_bounds, v0, v1, ortho.swapped);
+          }
           std::memcpy(q.rgba, pt.rgba, sizeof(q.rgba));
           q.blur_sigma = pt.blur_sigma;
           out_.tex_quads.push_back(q);
@@ -1964,7 +2298,25 @@ bool DenialTryShiftDirectSlice(
   }
   if (!DenialRectsClose(DlRect::Make(slot.bounds).Shift(dx, dy),
                         DlRect::Make(bounds), 1.5f)) {
-    return false;
+    // When a moving slice crosses a screen edge, slot.bounds and bounds are
+    // each clipped to frame_bounds while slot.direct holds unclipped scene
+    // geometry. Accept the shift when both clamped bounds match the group's
+    // own transformed bounds intersected with clip_t and frame_bounds.
+    auto expected_clamped = [&](const DlMatrix& m) -> DlRect {
+      DlRect r = slot.group.bounds.TransformAndClipBounds(m);
+      if (group.clip.has_value()) {
+        const DlRect clip_t =
+            group.clip->TransformAndClipBounds(surface_transform);
+        r = r.Intersection(clip_t).value_or(DlRect());
+      }
+      return r.Intersection(frame_bounds).value_or(DlRect());
+    };
+    const DlRect prev_expected = expected_clamped(slot.group.matrix);
+    const DlRect next_expected = expected_clamped(group.matrix);
+    if (!DenialRectsClose(prev_expected, DlRect::Make(slot.bounds), 2.5f) ||
+        !DenialRectsClose(next_expected, DlRect::Make(bounds), 2.5f)) {
+      return false;
+    }
   }
   if (dx != 0.0f || dy != 0.0f) {
     const auto shift4 = [dx, dy](float* v) {
@@ -2962,7 +3314,7 @@ class DenialLayerCaptureBase : public DenialRejectDrawsReceiver,
     paint_.mask_filter = filter != nullptr;
   }
   void setImageFilter(const DlImageFilter* filter) override {
-    paint_.image_filter = filter != nullptr;
+    paint_.image_filter = filter ? filter->shared() : nullptr;
   }
   void setInvertColors(bool invert) override { paint_.invert = invert; }
 
@@ -2981,7 +3333,7 @@ class DenialLayerCaptureBase : public DenialRejectDrawsReceiver,
     }
     if (options.renders_with_attributes()) {
       if (paint_.blend != DlBlendMode::kSrcOver || paint_.color_filter ||
-          paint_.image_filter || paint_.invert) {
+          paint_.image_filter != nullptr || paint_.invert) {
         failed_ = true;
         return;
       }
@@ -3006,7 +3358,7 @@ class DenialLayerCaptureBase : public DenialRejectDrawsReceiver,
     bool color_source = false;
     bool color_filter = false;
     bool mask_filter = false;
-    bool image_filter = false;
+    std::shared_ptr<const DlImageFilter> image_filter;
     bool invert = false;
   };
 
@@ -3025,6 +3377,10 @@ struct DenialGroupCaptureState {
   std::vector<EmbedderExternalViewEmbedder::DenialBakedClip> baked;
   DlScalar opacity = 1;
   bool invalid_clip = false;
+  std::shared_ptr<const DlImageFilter> image_filter;
+  DlMatrix image_filter_matrix;
+  std::optional<DlRect> image_filter_bounds;
+  uint32_t image_filter_id = 0;
 };
 
 // Captures a slice that draws 1..kDenialGroupMaxItems retained pictures (and no
@@ -3038,8 +3394,47 @@ class DenialGroupCapture final
   using BakedClip = EmbedderExternalViewEmbedder::DenialBakedClip;
   using GroupItem = EmbedderExternalViewEmbedder::DenialGroupItem;
 
+  void saveLayer(const DlRect& bounds,
+                 const SaveLayerOptions options,
+                 const DlImageFilter* backdrop,
+                 std::optional<int64_t> backdrop_id) override {
+    if (backdrop || options.contains_backdrop_filter()) {
+      stack_.push_back(state_);
+      failed_ = true;
+      return;
+    }
+    if (options.renders_with_attributes() && paint_.image_filter != nullptr) {
+      stack_.push_back(state_);
+      if (state_.image_filter != nullptr ||
+          paint_.image_filter->asBlur() == nullptr ||
+          paint_.blend != DlBlendMode::kSrcOver || paint_.color_filter ||
+          paint_.mask_filter || paint_.invert ||
+          !DenialClassifyOrtho2D(state_.matrix, /*allow_reflection=*/true)
+               .has_value()) {
+        failed_ = true;
+        return;
+      }
+      state_.opacity *= paint_.color.getAlphaF();
+      state_.image_filter = paint_.image_filter;
+      state_.image_filter_matrix = state_.matrix;
+      state_.image_filter_bounds = options.bounds_from_caller()
+                                       ? std::optional<DlRect>(bounds)
+                                       : std::nullopt;
+      state_.image_filter_id = ++next_filter_id_;
+      return;
+    }
+    if (state_.image_filter != nullptr) {
+      stack_.push_back(state_);
+      failed_ = true;
+      return;
+    }
+    DenialLayerCaptureBase::saveLayer(bounds, options, backdrop, backdrop_id);
+  }
+
   void clipRect(const DlRect& rect, DlClipOp clip_op, bool is_aa) override {
-    if (!state_.matrix.IsTranslationScaleOnly()) {
+    if (state_.image_filter != nullptr ||
+        !DenialClassifyOrtho2D(state_.matrix, /*allow_reflection=*/true)
+             .has_value()) {
       state_.invalid_clip = true;
       return;
     }
@@ -3076,17 +3471,28 @@ class DenialGroupCapture final
                        DlScalar opacity) override {
     if (failed_ || !display_list || raw_items_.size() >= kDenialGroupMaxItems ||
         state_.invalid_clip || !(state_.opacity * opacity > 0) ||
-        !state_.matrix.IsTranslationScaleOnly() ||
-        std::abs(state_.matrix.m[0]) <= 1e-6f ||
-        std::abs(state_.matrix.m[5]) <= 1e-6f) {
+        !DenialClassifyOrtho2D(state_.matrix, /*allow_reflection=*/true)
+             .has_value()) {
       failed_ = true;
       return;
+    }
+    if (state_.image_filter != nullptr) {
+      for (const RawItem& prev : raw_items_) {
+        if (prev.image_filter_id == state_.image_filter_id) {
+          failed_ = true;
+          return;
+        }
+      }
     }
     raw_items_.push_back({.picture = display_list,
                           .matrix = state_.matrix,
                           .opacity = state_.opacity * opacity,
                           .clip = state_.clip,
-                          .baked = state_.baked});
+                          .baked = state_.baked,
+                          .image_filter = state_.image_filter,
+                          .image_filter_matrix = state_.image_filter_matrix,
+                          .image_filter_bounds = state_.image_filter_bounds,
+                          .image_filter_id = state_.image_filter_id});
   }
 
   bool Finalize(const DlMatrix& surface_transform) {
@@ -3095,9 +3501,8 @@ class DenialGroupCapture final
     }
     const DlMatrix anchor = raw_items_[0].matrix;
     group.matrix = surface_transform * anchor;
-    if (!group.matrix.IsTranslationScaleOnly() ||
-        std::abs(group.matrix.m[0]) <= 1e-6f ||
-        std::abs(group.matrix.m[5]) <= 1e-6f) {
+    if (!DenialClassifyOrtho2D(group.matrix, /*allow_reflection=*/true)
+             .has_value()) {
       return false;
     }
     const DlMatrix anchor_inv = anchor.Invert();
@@ -3113,7 +3518,17 @@ class DenialGroupCapture final
     }
     group.clip = shared_clip ? first_clip : std::nullopt;
     const bool single = raw_items_.size() == 1;
-    group.opacity = single ? raw_items_[0].opacity : 1.0f;
+    bool uniform_opacity = single;
+    if (!single && raw_items_[0].opacity > 0.0f) {
+      uniform_opacity = true;
+      for (size_t i = 1; i < raw_items_.size(); ++i) {
+        if (std::abs(raw_items_[i].opacity - raw_items_[0].opacity) > 1e-4f) {
+          uniform_opacity = false;
+          break;
+        }
+      }
+    }
+    group.opacity = uniform_opacity ? raw_items_[0].opacity : 1.0f;
     group.items.clear();
     group.items.reserve(raw_items_.size());
     std::optional<DlRect> bounds_acc;
@@ -3121,9 +3536,15 @@ class DenialGroupCapture final
       GroupItem item;
       item.picture = std::move(raw.picture);
       item.relative_matrix = anchor_inv * raw.matrix;
-      item.opacity = single ? 1.0f : raw.opacity;
+      item.opacity = uniform_opacity ? 1.0f : raw.opacity;
       item.baked = std::move(raw.baked);
-      if (!shared_clip && raw.clip.has_value()) {
+      item.image_filter = std::move(raw.image_filter);
+      if (item.image_filter != nullptr) {
+        item.image_filter_matrix = anchor_inv * raw.image_filter_matrix;
+        item.image_filter_bounds = raw.image_filter_bounds;
+      }
+      if ((!shared_clip || item.image_filter != nullptr) &&
+          raw.clip.has_value()) {
         BakedClip rect_clip;
         rect_clip.kind = BakedClip::Kind::kRect;
         rect_clip.rect = *raw.clip;
@@ -3137,6 +3558,18 @@ class DenialGroupCapture final
       }
       DlRect local = item.picture->GetBounds().TransformAndClipBounds(
           item.relative_matrix);
+      if (item.image_filter != nullptr) {
+        if (const DlBlurImageFilter* blur = item.image_filter->asBlur()) {
+          const auto fo = DenialClassifyOrtho2D(item.image_filter_matrix,
+                                                /*allow_reflection=*/true);
+          if (fo.has_value()) {
+            const DlScalar sx = fo->swapped ? blur->sigma_y() : blur->sigma_x();
+            const DlScalar sy = fo->swapped ? blur->sigma_x() : blur->sigma_y();
+            local = local.Expand(std::ceil(sx * 3.0f) * fo->sx,
+                                 std::ceil(sy * 3.0f) * fo->sy);
+          }
+        }
+      }
       for (const BakedClip& c : item.baked) {
         if (c.op == DlClipOp::kIntersect) {
           local =
@@ -3168,10 +3601,16 @@ class DenialGroupCapture final
     DlScalar opacity = 1;
     std::optional<DlRect> clip;
     std::vector<BakedClip> baked;
+    std::shared_ptr<const DlImageFilter> image_filter;
+    DlMatrix image_filter_matrix;
+    std::optional<DlRect> image_filter_bounds;
+    uint32_t image_filter_id = 0;
   };
 
   void Bake(BakedClip baked_clip, DlClipOp clip_op, bool is_aa) {
-    if (!state_.matrix.IsTranslationScaleOnly()) {
+    if (state_.image_filter != nullptr ||
+        !DenialClassifyOrtho2D(state_.matrix, /*allow_reflection=*/true)
+             .has_value()) {
       state_.invalid_clip = true;
       return;
     }
@@ -3182,6 +3621,7 @@ class DenialGroupCapture final
   }
 
   std::vector<RawItem> raw_items_;
+  uint32_t next_filter_id_ = 0;
 };
 
 struct DenialSolidCaptureState {
@@ -3207,7 +3647,8 @@ class DenialSolidCapture final
       return;
     }
     if (clip_op != DlClipOp::kIntersect ||
-        !state_.matrix.IsTranslationScaleOnly()) {
+        !DenialClassifyOrtho2D(state_.matrix, /*allow_reflection=*/true)
+             .has_value()) {
       failed_ = true;
       return;
     }
@@ -3235,7 +3676,8 @@ class DenialSolidCapture final
                        DlScalar opacity) override {
     if (failed_ || found_ || depth_ > 0 || !display_list ||
         display_list->op_count(false) > 16 ||
-        !state_.matrix.IsTranslationScaleOnly()) {
+        !DenialClassifyOrtho2D(state_.matrix, /*allow_reflection=*/true)
+             .has_value()) {
       failed_ = true;
       return;
     }
@@ -3255,7 +3697,9 @@ class DenialSolidCapture final
     if (failed_ || found_ || paint_.style != DlDrawStyle::kFill ||
         paint_.blend != DlBlendMode::kSrcOver || paint_.color_source ||
         paint_.color_filter || paint_.mask_filter || paint_.image_filter ||
-        paint_.invert || !state_.matrix.IsTranslationScaleOnly()) {
+        paint_.invert ||
+        !DenialClassifyOrtho2D(state_.matrix, /*allow_reflection=*/true)
+             .has_value()) {
       failed_ = true;
       return;
     }
@@ -3348,8 +3792,13 @@ bool DenialSingleDraw(const sk_sp<DisplayList>& display_list) {
 bool DenialSamePlace(const DlMatrix& a,
                      const DlMatrix& b,
                      const DlRect& local) {
-  return DenialRectsClose(local.TransformAndClipBounds(a),
-                          local.TransformAndClipBounds(b), 1.0f / 64.0f);
+  if (!DenialRectsClose(local.TransformAndClipBounds(a),
+                        local.TransformAndClipBounds(b), 1.0f / 64.0f)) {
+    return false;
+  }
+  const auto oa = DenialClassifyOrtho2D(a, /*allow_reflection=*/true);
+  const auto ob = DenialClassifyOrtho2D(b, /*allow_reflection=*/true);
+  return !oa.has_value() || !ob.has_value() || oa->SameOrientation(*ob);
 }
 
 // Whether two pictures' baked clips cut them alike: the same shapes, in
@@ -3387,6 +3836,23 @@ bool DenialSameGroup(
         !DenialSameClips(a[i].baked, b[i].baked)) {
       return false;
     }
+    if (static_cast<bool>(a[i].image_filter) !=
+        static_cast<bool>(b[i].image_filter)) {
+      return false;
+    }
+    if (a[i].image_filter != nullptr) {
+      if (!(*a[i].image_filter == *b[i].image_filter) ||
+          a[i].image_filter_bounds.has_value() !=
+              b[i].image_filter_bounds.has_value() ||
+          (a[i].image_filter_bounds.has_value() &&
+           !DenialRectsClose(*a[i].image_filter_bounds,
+                             *b[i].image_filter_bounds, 1.0f / 64.0f)) ||
+          !DenialSamePlace(
+              a[i].image_filter_matrix, b[i].image_filter_matrix,
+              a[i].image_filter_bounds.value_or(a[i].picture->GetBounds()))) {
+        return false;
+      }
+    }
   }
   return true;
 }
@@ -3413,8 +3879,11 @@ EmbedderExternalViewEmbedder::DenialPlacement DenialPlace(
     const std::vector<DlIRect>& paint,
     const DlMatrix& transformation) {
   // matrix = place · raster, where place scales by positive factors.
-  const DlScalar sx = matrix.m[0] / raster.m[0];
-  const DlScalar sy = matrix.m[5] / raster.m[5];
+  const auto ro = DenialClassifyOrtho2D(raster, /*allow_reflection=*/true);
+  const auto mo = DenialClassifyOrtho2D(matrix, /*allow_reflection=*/true);
+  FML_DCHECK(ro.has_value() && mo.has_value() && ro->SameOrientation(*mo));
+  const DlScalar sx = mo->sx / ro->sx;
+  const DlScalar sy = mo->sy / ro->sy;
   const DlScalar tx = matrix.m[12];
   const DlScalar ty = matrix.m[13];
   const DlRect q = DlRect::Make(raster_rect);
@@ -3506,10 +3975,13 @@ std::optional<DenialPlacedPlan> DenialPlanPlacedGroup(
     bool moved,
     bool storage_is_ready) {
   const bool was_placed = slot.placement.has_value();
-  const DlScalar ax = group.matrix.m[0];
-  const DlScalar ay = group.matrix.m[5];
-  const DlScalar large = std::max(std::abs(ax), std::abs(ay));
-  const DlScalar small = std::min(std::abs(ax), std::abs(ay));
+  const auto go =
+      DenialClassifyOrtho2D(group.matrix, /*allow_reflection=*/true);
+  if (!go.has_value()) {
+    return std::nullopt;
+  }
+  const DlScalar large = std::max(go->sx, go->sy);
+  const DlScalar small = std::min(go->sx, go->sy);
   // Target pixels the group may show in: the slice's, inside its clips.
   DlRect visible = DlRect::Make(DenialTargetRect(bounds, surface_transform));
   if (group.clip.has_value()) {
@@ -3522,17 +3994,24 @@ std::optional<DenialPlacedPlan> DenialPlanPlacedGroup(
   // and at most twice it (bilinear minification beyond that skips texels), in
   // the same orientation.
   const auto serves = [&](const DlMatrix& raster) {
-    const DlScalar scale = std::abs(raster.m[0]);
-    return raster.m[0] * ax > 0 && raster.m[5] * ay > 0 &&
-           scale >= large * (1 - 1e-4f) && small * 2 >= scale;
+    const auto ro = DenialClassifyOrtho2D(raster, /*allow_reflection=*/true);
+    if (!ro.has_value() || !ro->SameOrientation(*go)) {
+      return false;
+    }
+    const DlScalar scale = ro->sx;
+    return scale >= large * (1 - 1e-4f) && small * 2 >= scale;
   };
   const auto is_exact_1to1 = [&](const DlMatrix& raster) {
+    const auto ro = DenialClassifyOrtho2D(raster, /*allow_reflection=*/true);
+    if (!ro.has_value() || !ro->SameOrientation(*go)) {
+      return false;
+    }
     constexpr DlScalar kScaleEps = 1e-4f;
     constexpr DlScalar kTransEps = 1.0f / 64.0f;
     const DlScalar tx = group.matrix.m[12];
     const DlScalar ty = group.matrix.m[13];
-    return std::abs(raster.m[0] - ax) <= kScaleEps &&
-           std::abs(raster.m[5] - ay) <= kScaleEps &&
+    return std::abs(ro->sx - go->sx) <= kScaleEps &&
+           std::abs(ro->sy - go->sy) <= kScaleEps &&
            std::abs(tx - std::round(tx)) <= kTransEps &&
            std::abs(ty - std::round(ty)) <= kTransEps;
   };
@@ -3559,16 +4038,20 @@ std::optional<DenialPlacedPlan> DenialPlanPlacedGroup(
   }
   // A growing group renders ahead of its scale, so the next frames keep the
   // raster.
-  const DlScalar before = was_placed
-                              ? std::abs(slot.placement->raster.m[0])
-                              : std::max(std::abs(slot.group.matrix.m[0]),
-                                         std::abs(slot.group.matrix.m[5]));
+  const auto prev_ortho =
+      was_placed ? DenialClassifyOrtho2D(slot.placement->raster,
+                                         /*allow_reflection=*/true)
+                 : (!slot.group.empty()
+                        ? DenialClassifyOrtho2D(slot.group.matrix,
+                                                /*allow_reflection=*/true)
+                        : std::nullopt);
+  const DlScalar before =
+      prev_ortho.has_value() ? std::max(prev_ortho->sx, prev_ortho->sy) : large;
   DlScalar scale = large > before ? large * 1.25f : large;
   if (small * 2 < scale) {
     scale = large;
   }
-  const DlMatrix raster = DlMatrix::MakeScale(
-      {std::copysign(scale, ax), std::copysign(scale, ay), 1});
+  const DlMatrix raster = DenialMakeOrthoScale(*go, scale);
   const DlIRect raster_rect =
       DlIRect::RoundOut(group.bounds.TransformAndClipBounds(raster)).Expand(1);
   const uint64_t visible_area =
@@ -3595,10 +4078,26 @@ std::optional<DenialPlacedPlan> DenialPlanPlacedGroup(
        group.items) {
     raster_builder.Save();
     DenialApplyBakedClips(raster_builder, raster, item.baked);
-    if (!item.relative_matrix.IsIdentity()) {
-      raster_builder.Transform(item.relative_matrix);
+    if (item.image_filter != nullptr) {
+      if (!item.image_filter_matrix.IsIdentity()) {
+        raster_builder.Transform(item.image_filter_matrix);
+      }
+      DlPaint filter_paint;
+      filter_paint.setImageFilter(item.image_filter.get());
+      raster_builder.SaveLayer(item.image_filter_bounds, &filter_paint);
+      const DlMatrix inner =
+          item.image_filter_matrix.Invert() * item.relative_matrix;
+      if (!inner.IsIdentity()) {
+        raster_builder.Transform(inner);
+      }
+      raster_builder.DrawDisplayList(item.picture, item.opacity);
+      raster_builder.Restore();
+    } else {
+      if (!item.relative_matrix.IsIdentity()) {
+        raster_builder.Transform(item.relative_matrix);
+      }
+      raster_builder.DrawDisplayList(item.picture, item.opacity);
     }
-    raster_builder.DrawDisplayList(item.picture, item.opacity);
     raster_builder.Restore();
   }
   plan.render_list = raster_builder.Build();
@@ -4674,11 +5173,14 @@ void EmbedderExternalViewEmbedder::SubmitDenialLayered(
           ++audit->rendered_content;
         }
       }
-      const bool moved =
-          same_picture &&
-          (!DenialSamePlace(slot.group.matrix, group.matrix, group.bounds) ||
-           group.opacity != slot.group.opacity);
       const bool was_placed = slot.placement.has_value();
+      const bool fading_group =
+          !group.empty() && group.opacity < 1.0f - 1e-4f && !was_placed;
+      const bool moved =
+          (same_picture &&
+           (!DenialSamePlace(slot.group.matrix, group.matrix, group.bounds) ||
+            group.opacity != slot.group.opacity)) ||
+          fading_group;
       uint8_t next_still_frames = 0;
       std::optional<DenialPlacement> placement;
       // What renders into storage, when anything does.
