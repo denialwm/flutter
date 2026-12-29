@@ -2418,16 +2418,23 @@ FlutterEngineResult FlutterEngineInitialize(size_t version,
   settings.enable_wide_gamut = SAFE_ACCESS(args, enable_wide_gamut, false);
 
   if (!flutter::DartVM::IsRunningPrecompiledCode()) {
-    // Verify the assets path contains Dart 2 kernel assets.
+    // Verify the assets path contains Dart 2 kernel assets (either a single
+    // kernel_blob.bin or a newline-delimited kernel_blob.list of pieces).
     const std::string kApplicationKernelSnapshotFileName = "kernel_blob.bin";
+    const std::string kApplicationKernelListFileName = "kernel_blob.list";
     std::string application_kernel_path = fml::paths::JoinPaths(
         {settings.assets_path, kApplicationKernelSnapshotFileName});
-    if (!fml::IsFile(application_kernel_path)) {
+    std::string application_kernel_list_path = fml::paths::JoinPaths(
+        {settings.assets_path, kApplicationKernelListFileName});
+    if (fml::IsFile(application_kernel_path)) {
+      settings.application_kernel_asset = kApplicationKernelSnapshotFileName;
+    } else if (fml::IsFile(application_kernel_list_path)) {
+      settings.application_kernel_list_asset = kApplicationKernelListFileName;
+    } else {
       return LOG_EMBEDDER_ERROR(
           kInvalidArguments,
           "Not running in AOT mode but could not resolve the kernel binary.");
     }
-    settings.application_kernel_asset = kApplicationKernelSnapshotFileName;
   }
 
   if (SAFE_ACCESS(args, root_isolate_create_callback, nullptr) != nullptr) {
@@ -2784,8 +2791,8 @@ FlutterEngineResult FlutterEngineInitialize(size_t version,
     }
   };
 
-  auto run_configuration =
-      flutter::RunConfiguration::InferFromSettings(settings);
+  auto run_configuration = flutter::RunConfiguration::InferFromSettings(
+      settings, task_runners.GetIOTaskRunner());
 
   if (SAFE_ACCESS(args, custom_dart_entrypoint, nullptr) != nullptr) {
     auto dart_entrypoint = std::string{args->custom_dart_entrypoint};
