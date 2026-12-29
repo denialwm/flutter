@@ -74,8 +74,15 @@ void BackdropFilterLayer::Preroll(PrerollContext* context) {
       context->view_embedder->DenialLayeredComposition()) {
     // The filter reads the composed scene below it. Open the material as a
     // cut, record the children in their own slice, and close it after them.
-    context->has_texture_layer = true;
+    // Skip completely culled off-screen filters (e.g. off-screen shade tiles
+    // or notification cards during page swipe / sheet slide) so they never
+    // register empty cuts or split slices.
     const DlRect bounds = context->state_stack.local_cull_rect();
+    if (bounds.IsEmpty() || context->state_stack.device_cull_rect().IsEmpty()) {
+      set_paint_bounds(DlRect());
+      return;
+    }
+    context->has_texture_layer = true;
     MutatorsStack mutators;
     context->state_stack.fill(&mutators);
     DenialCutEntry entry;

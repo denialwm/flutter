@@ -26,8 +26,12 @@ void FrozenGlassLayer::Preroll(PrerollContext* context) {
   const DlGlassImageFilter* glass = glass_ ? glass_->asGlass() : nullptr;
   if (glass && frost_ && context->view_embedder &&
       context->view_embedder->DenialLayeredComposition()) {
-    context->has_texture_layer = true;
     const DlRect bounds = glass->shape().GetBounds();
+    if (bounds.IsEmpty() || context->state_stack.content_culled(bounds)) {
+      set_paint_bounds(DlRect());
+      return;
+    }
+    context->has_texture_layer = true;
     MutatorsStack mutators;
     context->state_stack.fill(&mutators);
     DenialCutEntry entry;
